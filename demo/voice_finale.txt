@@ -1,0 +1,16 @@
+# What the judge says out loud. The agent decides the tool calls from the
+# replies it gets back; nothing here maps to a hardcoded sequence of tools.
+Plan a three night trip from Delhi to Mumbai starting May 1, budget forty thousand rupees.
+Book the nine AM flight.
+Yes.
+Book the Sunshine hotel.
+Yes.
+Add the city tour.
+Yes.
+Actually, change my flight to the eight AM flight.
+Yes.
+Swap to the cheaper hotel.
+Yes.
+Finally, cancel the city tour.
+Yes.
+That's everything. Read me my budget and sign the receipt.

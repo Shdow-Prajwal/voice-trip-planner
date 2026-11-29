@@ -1,0 +1,654 @@
+"""LLM-backed conversational brain that drives the MCP server over tool calling.
+
+Unlike the rule-based `agent.brain.Brain`, `LLMBrain` understands arbitrary
+natural language, follow-up questions, comparisons, and unexpected judge queries
+while remaining 100% bound to the MCP server's financial invariants:
+
+- Every tool schema is discovered dynamically from `api.list_tools()`.
+- Every money-moving action still requires a server-issued `approval_token`
+  from `request_approval`.
+- Every price, shortfall, penalty, and reconciliation statement comes from tool
+  responses — the LLM cannot invent balances or bypass the ledger.
+
+Supports Google Gemini REST (`GEMINI_API_KEY` / `GOOGLE_API_KEY`) and
+OpenRouter / OpenAI-compatible chat completions (`OPENROUTER_API_KEY` /
+`OPENAI_API_KEY`) using `httpx` directly so there are no extra SDK conflicts.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
+from typing import Any, Callable
+
+import httpx
+
+from .api import AgentToolError
+
+PROMPT_PATH = Path(__file__).resolve().parent.parent / "demo" / "agent_system_prompt.md"
+DEFAULT_DOTENV_PATH = Path(__file__).resolve().parent.parent / ".env"
+
+
+def load_dotenv(path: Path | None = None) -> int:
+    """Populate os.environ from a local `.env` file without overwriting existing keys."""
+    env_file = path or DEFAULT_DOTENV_PATH
+    if not env_file.exists():
+        return 0
+    loaded = 0
+    for raw in env_file.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[7:].strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        if key and value and key not in os.environ:
+            os.environ[key] = value
+            loaded += 1
+    return loaded
+
+DEFAULT_MODELS = {
+    "gemini": "gemini-flash-latest",
+    "openrouter": "google/gemini-3.8-flash",
+    "openai": "gpt-4o-mini",
+}
+
+FALLBACK_MODELS: dict[str, tuple[str, ...]] = {
+    "gemini": (
+        "gemini-flash-latest",
+        "gemini-flash-lite-latest",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+    ),
+    "openrouter": (
+        "google/gemini-3.8-flash",
+        "google/gemini-3.7-flash",
+        "google/gemini-3.5-flash",
+        "google/gemini-2.5-flash",
+    ),
+    "openai": ("gpt-4o-mini",),
+}
+
+RETRIABLE_STATUS_CODES = {404, 429, 500, 502, 503, 504}
+
+DEFAULT_URLS = {
+    "openrouter": "https://openrouter.ai/api/v1/chat/completions",
+    "openai": "https://api.openai.com/v1/chat/completions",
+}
+
+ToolTraceCallback = Callable[[str, dict[str, Any], dict[str, Any], bool], None]
+
+
+class LLMConfigError(RuntimeError):
+    """Raised when no usable LLM API key or configuration is available."""
+
+
+@dataclass(frozen=True)
+class LLMConfig:
+    provider: str
+    api_key: str
+    model: str
+    base_url: str | None = None
+
+
+def resolve_llm_config(
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+    api_key: str | None = None,
+    base_url: str | None = None,
+) -> LLMConfig:
+    """Pick an LLM backend from explicit arguments or environment variables."""
+    requested = (provider or os.environ.get("TRIP_LLM_PROVIDER") or "auto").strip().lower()
+    chosen_model = (model or os.environ.get("TRIP_LLM_MODEL") or "").strip()
+    chosen_url = (base_url or os.environ.get("TRIP_LLM_BASE_URL") or "").strip() or None
+
+    gemini_key = api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    openrouter_key = api_key or os.environ.get("OPENROUTER_API_KEY")
+    openai_key = api_key or os.environ.get("OPENAI_API_KEY")
+
+    if requested == "auto":
+        if gemini_key:
+            requested = "gemini"
+        elif openrouter_key:
+            requested = "openrouter"
+        elif openai_key:
+            requested = "openai"
+        else:
+            raise LLMConfigError(
+                "No LLM API key found. Set GEMINI_API_KEY (or GOOGLE_API_KEY) or OPENROUTER_API_KEY."
+            )
+
+    if requested == "gemini":
+        if not gemini_key:
+            raise LLMConfigError("GEMINI_API_KEY or GOOGLE_API_KEY is required for provider='gemini'.")
+        return LLMConfig(
+            provider="gemini",
+            api_key=gemini_key,
+            model=chosen_model or DEFAULT_MODELS["gemini"],
+            base_url=chosen_url,
+        )
+    if requested in ("openrouter", "openai"):
+        key = openrouter_key if requested == "openrouter" else openai_key
+        if not key:
+            env_name = "OPENROUTER_API_KEY" if requested == "openrouter" else "OPENAI_API_KEY"
+            raise LLMConfigError(f"{env_name} is required for provider={requested!r}.")
+        return LLMConfig(
+            provider=requested,
+            api_key=key,
+            model=chosen_model or DEFAULT_MODELS[requested],
+            base_url=chosen_url or DEFAULT_URLS[requested],
+        )
+    raise LLMConfigError(f"Unsupported LLM provider {requested!r}; choose auto, gemini, openrouter, or openai.")
+
+
+def load_system_prompt(*, user_id: str, today: date) -> str:
+    """Build the runtime system prompt from demo/agent_system_prompt.md."""
+    base = PROMPT_PATH.read_text(encoding="utf-8").strip() if PROMPT_PATH.exists() else ""
+    runtime = (
+        "\n\n## Runtime session context\n"
+        f"- Today's date is {today.isoformat()} ({today.strftime('%A')}). "
+        "Resolve spoken dates like 'May 1' to the next upcoming ISO date (YYYY-MM-DD).\n"
+        f"- The authenticated traveler `user_id` for `create_trip` is `{user_id}`.\n"
+        "- Available cities include 59 domestic and international hubs (Delhi, Mumbai, Goa, "
+        "Bengaluru, Jaipur, Udaipur, Jodhpur, Jaisalmer, Kochi, Hyderabad, Chennai, Kolkata, "
+        "Pune, Ahmedabad, Varanasi, Amritsar, Chandigarh, Srinagar, Leh, Manali, Shimla, "
+        "Darjeeling, Port Blair, Guwahati, Lucknow, Agra, Indore, Puducherry, Ayodhya, Mysuru, "
+        "Dubai, Abu Dhabi, Singapore, Bangkok, Bali, Tokyo, London, Paris, New York). "
+        "(Note: DEL->BLR intentionally has no direct flights to demonstrate graceful NoResults handling.)\n"
+        "- Keep responses concise, natural, and purely plain spoken English (no markdown bold, "
+        "no bullet lists, no code ticks, no emojis) because replies are read aloud by TTS.\n"
+        "- When `request_approval` returns a `phrase` and `approval_token`, read the phrase "
+        "faithfully and WAIT for the traveler's explicit confirmation before calling the "
+        "money-moving tool in a subsequent turn.\n"
+        "- Never claim a receipt was emailed; `export_certificate` saves a local JSON file."
+    )
+    return base + runtime
+
+
+def sanitize_schema_for_gemini(schema: Any) -> Any:
+    """Convert standard JSON Schema into the subset Gemini's REST API accepts."""
+    if isinstance(schema, list):
+        return [sanitize_schema_for_gemini(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+
+    out: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key == "additionalProperties":
+            continue
+        if key == "type" and isinstance(value, list):
+            non_null = [t for t in value if t != "null"]
+            out["type"] = non_null[0] if non_null else "string"
+            continue
+        if key == "properties" and isinstance(value, dict):
+            out["properties"] = {k: sanitize_schema_for_gemini(v) for k, v in value.items()}
+            continue
+        if key == "items":
+            out["items"] = sanitize_schema_for_gemini(value)
+            continue
+        if key in ("anyOf", "oneOf", "allOf") and isinstance(value, list):
+            branches = [sanitize_schema_for_gemini(branch) for branch in value]
+            non_null_branches = [
+                b for b in branches if not (isinstance(b, dict) and b.get("type") == "null" and len(b) == 1)
+            ]
+            if key in ("anyOf", "oneOf") and len(non_null_branches) == 1 and isinstance(non_null_branches[0], dict):
+                for b_key, b_val in non_null_branches[0].items():
+                    out.setdefault(b_key, b_val)
+            elif non_null_branches:
+                out[key] = non_null_branches
+            continue
+        out[key] = sanitize_schema_for_gemini(value) if isinstance(value, (dict, list)) else value
+    if out.get("type") == "object" and not out.get("properties") and (
+        "properties" not in schema or bool(out.get("required"))
+    ):
+        desc = str(out.get("description") or "").lower()
+        if "flight_preference" in desc or "min_hotel_rating" in desc:
+            out["properties"] = {
+                "flight_preference": {"type": "string", "description": "morning, cheapest, fastest, or balanced"},
+                "min_hotel_rating": {"type": "integer", "description": "Minimum star rating (1-5)"},
+            }
+        elif out.get("required"):
+            out["properties"] = {str(req): {"type": "string"} for req in out["required"]}
+        else:
+            out["properties"] = {"certificate_id": {"type": "string"}}
+    return out
+
+
+def clean_for_speech(text: str) -> str:
+    """Strip stray markdown formatting so replies read cleanly aloud."""
+    cleaned = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+    cleaned = re.sub(r"__(.+?)__", r"\1", cleaned)
+    cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
+    cleaned = re.sub(r"(?m)^\s*[-*•]\s+", "", cleaned)
+    cleaned = re.sub(r"(?m)^\s*#{1,6}\s+", "", cleaned)
+    cleaned = re.sub(r"\s*\n+\s*", " ", cleaned)
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
+
+
+def _extract_api_error(response: httpx.Response) -> str:
+    try:
+        err = response.json().get("error")
+        if isinstance(err, dict) and err.get("message"):
+            return str(err["message"])
+        if err:
+            return str(err)
+    except Exception:
+        pass
+    return response.text[:200].strip()
+
+
+class LLMBrain:
+    """Conversational LLM agent that drives MCP tools and stays bound to server state."""
+
+    def __init__(
+        self,
+        api: Any,
+        *,
+        today: date | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        max_tool_rounds: int = 10,
+        timeout: float = 8.0,
+        http_client: httpx.Client | None = None,
+        on_tool_call: ToolTraceCallback | None = None,
+    ) -> None:
+        self.api = api
+        self.today = today or date.today()
+        self.user = getattr(api, "user", "traveler")
+        self.config = resolve_llm_config(
+            provider=provider,
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+        )
+        self._active_model = self.config.model
+        self.max_tool_rounds = max_tool_rounds
+        self.timeout = timeout
+        self._client = http_client or httpx.Client(timeout=timeout)
+        self._owns_client = http_client is None
+        self.on_tool_call = on_tool_call
+
+        self.trip_id: str | None = None
+        self.pending: dict[str, Any] | None = None
+        self.system_prompt = load_system_prompt(user_id=self.user, today=self.today)
+        self._tools: list[dict[str, Any]] | None = None
+        # Conversation histories kept in provider-native shape for exact round-tripping.
+        self._openai_messages: list[dict[str, Any]] = [
+            {"role": "system", "content": self.system_prompt}
+        ]
+        self._gemini_contents: list[dict[str, Any]] = []
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def _discover_tools(self) -> list[dict[str, Any]]:
+        if self._tools is None:
+            if hasattr(self.api, "list_tools"):
+                self._tools = self.api.list_tools()
+            else:
+                from app import tools as app_tools
+
+                self._tools = app_tools.list_tools()
+        return self._tools
+
+    def _invoke_tool(self, name: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        args = dict(arguments or {})
+        if name == "create_trip" and not args.get("user_id"):
+            args["user_id"] = self.user
+        try:
+            result = self.api.call(name, **args)
+            if name == "reset_demo_data":
+                self.trip_id = None
+                self.pending = None
+            elif name == "create_trip" and result.get("trip_id"):
+                self.trip_id = str(result["trip_id"])
+            if name == "request_approval" and result.get("approval_token"):
+                self.pending = {
+                    "action": result.get("action"),
+                    "target": result.get("target_id"),
+                    "token": result.get("approval_token"),
+                    "phrase": result.get("phrase"),
+                }
+            elif name.startswith(("confirm_", "cancel_", "change_")) or name in ("book_activity", "execute_salvage_plan"):
+                self.pending = None
+            if self.on_tool_call:
+                self.on_tool_call(name, args, result, False)
+            return result, False
+        except AgentToolError as exc:
+            error_payload: dict[str, Any] = {
+                "isError": True,
+                "code": exc.code,
+                "message": exc.message,
+            }
+            if exc.hint:
+                error_payload["hint"] = exc.hint
+            if exc.details:
+                error_payload["details"] = exc.details
+            if self.on_tool_call:
+                self.on_tool_call(name, args, error_payload, True)
+            return error_payload, True
+        except Exception as exc:  # noqa: BLE001 - keep turn alive and tell the model
+            error_payload = {"isError": True, "code": "InternalError", "message": str(exc)}
+            if self.on_tool_call:
+                self.on_tool_call(name, args, error_payload, True)
+            return error_payload, True
+
+    def turn(self, utterance: str) -> str:
+        text = utterance.strip()
+        if not text:
+            return "I'm listening."
+        if self.config.provider == "gemini":
+            return self._turn_gemini(text)
+        return self._turn_openai(text)
+
+    # ------------------------------------------------------------------ #
+    # OpenRouter / OpenAI chat-completions tool loop
+    # ------------------------------------------------------------------ #
+
+    def _openai_tools_payload(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": spec["name"],
+                    "description": spec["description"],
+                    "parameters": spec["inputSchema"],
+                },
+            }
+            for spec in self._discover_tools()
+        ]
+
+    def _candidate_models(self) -> list[str]:
+        models = [self._active_model]
+        if self.config.model not in models:
+            models.append(self.config.model)
+        for candidate in FALLBACK_MODELS.get(self.config.provider, ()):
+            if candidate not in models:
+                models.append(candidate)
+        return models
+
+    def _post_openai_with_fallback(
+        self, headers: dict[str, str], messages: list[dict[str, Any]], tools_payload: list[dict[str, Any]]
+    ) -> httpx.Response:
+        models = self._candidate_models()
+        last_exc: httpx.HTTPError | None = None
+        last_resp: httpx.Response | None = None
+        for idx, model in enumerate(models):
+            body = {
+                "model": model,
+                "messages": messages,
+                "tools": tools_payload,
+                "tool_choice": "auto",
+                "temperature": 0.2,
+            }
+            try:
+                response = self._client.post(str(self.config.base_url), headers=headers, json=body)
+            except httpx.HTTPError as exc:
+                last_exc = exc
+                if idx + 1 < len(models):
+                    print(
+                        f"[LLM fallback] {model} hit {type(exc).__name__}; trying {models[idx + 1]}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    continue
+                raise
+            last_resp = response
+            if response.status_code in RETRIABLE_STATUS_CODES and idx + 1 < len(models):
+                print(
+                    f"[LLM fallback] {model} returned {response.status_code}; trying {models[idx + 1]}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            if response.status_code < 400:
+                self._active_model = model
+            return response
+        if last_resp is not None:
+            return last_resp
+        assert last_exc is not None
+        raise last_exc
+
+    def _post_gemini_with_fallback(
+        self, headers: dict[str, str], body: dict[str, Any]
+    ) -> httpx.Response:
+        models = [self.config.model] if self.config.base_url else self._candidate_models()
+        last_exc: httpx.HTTPError | None = None
+        last_resp: httpx.Response | None = None
+        for idx, model in enumerate(models):
+            url = (
+                self.config.base_url
+                or f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            )
+            try:
+                response = self._client.post(url, headers=headers, json=body)
+            except httpx.HTTPError as exc:
+                last_exc = exc
+                if idx + 1 < len(models):
+                    print(
+                        f"[Gemini fallback] {model} hit {type(exc).__name__}; trying {models[idx + 1]}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    continue
+                raise
+            last_resp = response
+            if response.status_code in RETRIABLE_STATUS_CODES and idx + 1 < len(models):
+                print(
+                    f"[Gemini fallback] {model} returned {response.status_code}; trying {models[idx + 1]}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            if response.status_code < 400:
+                self._active_model = model
+            return response
+        if last_resp is not None:
+            return last_resp
+        assert last_exc is not None
+        raise last_exc
+
+    def _turn_openai(self, text: str) -> str:
+        checkpoint = len(self._openai_messages)
+        self._openai_messages.append({"role": "user", "content": text})
+        tools_payload = self._openai_tools_payload()
+        headers = {
+            "Authorization": f"Bearer {self.config.api_key}",
+            "Content-Type": "application/json",
+        }
+        if self.config.provider == "openrouter":
+            headers["HTTP-Referer"] = "http://127.0.0.1:8000"
+            headers["X-Title"] = "Voice Trip Planner"
+
+        for _ in range(self.max_tool_rounds):
+            try:
+                response = self._post_openai_with_fallback(
+                    headers, self._openai_messages, tools_payload
+                )
+            except httpx.HTTPError:
+                del self._openai_messages[checkpoint:]
+                return "I had a brief connection hiccup with the language model. Please say that again."
+            if response.status_code >= 400:
+                detail = _extract_api_error(response)
+                print(f"[LLM {response.status_code}] {detail}", file=sys.stderr, flush=True)
+                del self._openai_messages[checkpoint:]
+                if response.status_code in (401, 402, 403):
+                    return (
+                        f"My language model API key was rejected or reached its limit "
+                        f"({response.status_code}). Check your API key or run without LLM mode."
+                    )
+                return f"I hit a language model error ({response.status_code}). Please try again."
+            try:
+                data = response.json()
+            except (ValueError, json.JSONDecodeError):
+                del self._openai_messages[checkpoint:]
+                return "I received an unreadable response from the language model. Please try again."
+            if "error" in data and not data.get("choices"):
+                del self._openai_messages[checkpoint:]
+                return "The language model returned an error. Please try again."
+            choices = data.get("choices") or []
+            if not choices:
+                del self._openai_messages[checkpoint:]
+                return "I did not get a response back. Please repeat that."
+            message = choices[0].get("message") or {}
+            raw_tool_calls = message.get("tool_calls") or []
+            normalized_calls: list[dict[str, Any]] = []
+            for idx, call in enumerate(raw_tool_calls):
+                fn = call.get("function") or {}
+                cname = str(fn.get("name") or "")
+                cid = str(call.get("id") or f"call_{idx}_{cname or 'tool'}")
+                if call.get("id") != cid:
+                    normalized_calls.append({**call, "id": cid})
+                else:
+                    normalized_calls.append(call)
+            assistant_entry: dict[str, Any] = {
+                "role": "assistant",
+                "content": message.get("content") or "",
+            }
+            if normalized_calls:
+                assistant_entry["tool_calls"] = normalized_calls
+            if message.get("reasoning_details") is not None:
+                assistant_entry["reasoning_details"] = message["reasoning_details"]
+            self._openai_messages.append(assistant_entry)
+
+            if not normalized_calls:
+                reply = clean_for_speech(message.get("content") or "")
+                return reply or "Done."
+
+            for call in normalized_calls:
+                call_id = str(call["id"])
+                fn = call.get("function") or {}
+                name = str(fn.get("name") or "")
+                raw_args = fn.get("arguments") or "{}"
+                if isinstance(raw_args, dict):
+                    args = raw_args
+                else:
+                    try:
+                        parsed = json.loads(raw_args)
+                        args = parsed if isinstance(parsed, dict) else {}
+                    except json.JSONDecodeError as exc:
+                        result = {
+                            "isError": True,
+                            "code": "InvalidInput",
+                            "message": f"Malformed JSON tool arguments: {exc}",
+                        }
+                        self._openai_messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call_id,
+                                "content": json.dumps(result, default=str),
+                            }
+                        )
+                        continue
+                result, _ = self._invoke_tool(name, args)
+                self._openai_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": json.dumps(result, default=str),
+                    }
+                )
+
+        del self._openai_messages[checkpoint:]
+        return "I needed too many steps to complete that request. Could you rephrase it?"
+
+    # ------------------------------------------------------------------ #
+    # Direct Google Gemini REST generateContent tool loop
+    # ------------------------------------------------------------------ #
+
+    def _gemini_tools_payload(self) -> list[dict[str, Any]]:
+        declarations = [
+            {
+                "name": spec["name"],
+                "description": spec["description"],
+                "parameters": sanitize_schema_for_gemini(spec["inputSchema"]),
+            }
+            for spec in self._discover_tools()
+        ]
+        return [{"functionDeclarations": declarations}]
+
+    def _turn_gemini(self, text: str) -> str:
+        checkpoint = len(self._gemini_contents)
+        self._gemini_contents.append({"role": "user", "parts": [{"text": text}]})
+        headers = {
+            "x-goog-api-key": self.config.api_key,
+            "Content-Type": "application/json",
+        }
+        tools_payload = self._gemini_tools_payload()
+
+        for _ in range(self.max_tool_rounds):
+            body = {
+                "systemInstruction": {"parts": [{"text": self.system_prompt}]},
+                "contents": self._gemini_contents,
+                "tools": tools_payload,
+                "generationConfig": {"temperature": 0.2},
+            }
+            try:
+                response = self._post_gemini_with_fallback(headers, body)
+            except httpx.HTTPError:
+                del self._gemini_contents[checkpoint:]
+                return "I had a brief connection hiccup with Gemini. Please say that again."
+            if response.status_code >= 400:
+                detail = _extract_api_error(response)
+                print(f"[Gemini {response.status_code}] {detail}", file=sys.stderr, flush=True)
+                del self._gemini_contents[checkpoint:]
+                if response.status_code in (401, 402, 403):
+                    return (
+                        f"My Gemini API key was rejected or reached its limit "
+                        f"({response.status_code}). Check GEMINI_API_KEY or run without LLM mode."
+                    )
+                return f"I hit a Gemini API error ({response.status_code}). Please try again."
+            try:
+                data = response.json()
+            except (ValueError, json.JSONDecodeError):
+                del self._gemini_contents[checkpoint:]
+                return "I received an unreadable response from Gemini. Please try again."
+            candidates = data.get("candidates") or []
+            if not candidates:
+                del self._gemini_contents[checkpoint:]
+                return "I did not get a response back. Please repeat that."
+            content = candidates[0].get("content") or {}
+            parts = content.get("parts") or []
+            # Keep original parts intact (preserves thoughtSignature if emitted by Gemini 2.5+).
+            self._gemini_contents.append({"role": "model", "parts": parts})
+
+            function_calls = [p["functionCall"] for p in parts if "functionCall" in p]
+            if not function_calls:
+                spoken = clean_for_speech(
+                    " ".join(str(p.get("text", "")).strip() for p in parts if p.get("text"))
+                )
+                return spoken or "Done."
+
+            response_parts: list[dict[str, Any]] = []
+            for fc in function_calls:
+                name = str(fc.get("name") or "")
+                args = fc.get("args") or {}
+                if not isinstance(args, dict):
+                    args = {}
+                result, _ = self._invoke_tool(name, args)
+                response_parts.append(
+                    {
+                        "functionResponse": {
+                            "name": name,
+                            "response": {"result": result},
+                        }
+                    }
+                )
+            self._gemini_contents.append({"role": "user", "parts": response_parts})
+
+        del self._gemini_contents[checkpoint:]
+        return "I needed too many steps to complete that request. Could you rephrase it?"

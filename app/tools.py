@@ -1,0 +1,1742 @@
+"""The MCP tool surface: schemas + handlers.
+
+Every capability the voice agent has is listed here. Nothing else is reachable
+over the wire, which is what "the MCP server checks all actions" means in
+practice. Handlers run inside one serialised transaction; mutating handlers
+honour an `idempotency_key` so a retried voice turn cannot double-book.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import sqlite3
+import time
+from datetime import date, timedelta
+from typing import Any, Callable
+
+from . import (
+    approvals,
+    audit_persist,
+    bookings,
+    capacity,
+    certificate,
+    config,
+    db,
+    inventory,
+    ledger,
+    recommend,
+    saga,
+    trips,
+    trust_voice,
+    xray,
+)
+from .errors import (
+    Conflict,
+    IdempotencyConflict,
+    InvalidInput,
+    NotFound,
+    ToolError,
+    Unauthorized,
+)
+from .money import format_inr_short, rupees_to_paise
+
+Handler = Callable[[sqlite3.Connection, dict[str, Any]], dict[str, Any]]
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+
+def _str(args: dict[str, Any], name: str, *, required: bool = True) -> str | None:
+    value = args.get(name)
+    if value is None or (isinstance(value, str) and not value.strip()):
+        if required:
+            raise InvalidInput(f"{name} is required", field=name)
+        return None
+    if isinstance(value, (bool, list, dict, tuple, set, float)):
+        raise InvalidInput(f"{name} must be a string", field=name)
+    return str(value).strip()
+
+
+def _bool(args: dict[str, Any], name: str, *, default: bool = False) -> bool:
+    raw = args.get(name)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int) and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if cleaned in ("true", "1", "yes"):
+            return True
+        if cleaned in ("false", "0", "no", ""):
+            return False
+    raise InvalidInput(f"{name} must be a boolean", field=name)
+
+
+def _int(args: dict[str, Any], name: str, *, default: int) -> int:
+    raw = args.get(name)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise InvalidInput(f"{name} must be an integer", field=name)
+    try:
+        return int(raw)
+    except (TypeError, ValueError) as exc:
+        raise InvalidInput(f"{name} must be an integer, got {raw!r}", field=name) from exc
+
+
+def _parse_rupees_value(raw: Any, *, field: str) -> int:
+    if isinstance(raw, bool):
+        raise InvalidInput(f"{field} cannot be a boolean", field=field)
+    # External JSON/MCP clients often send JSON numbers (e.g. 25000.0) as float.
+    if isinstance(raw, float):
+        if not math.isfinite(raw):
+            raise InvalidInput(f"{field} must be a finite number", field=field)
+        raw = f"{raw:.2f}" if (raw * 100) % 1 == 0 else str(raw)
+    try:
+        return rupees_to_paise(raw)
+    except (ValueError, OverflowError) as exc:
+        raise InvalidInput(str(exc), field=field) from exc
+
+
+def _budget_from_args(args: dict[str, Any]) -> int | None:
+    if "budget_paise" in args and args["budget_paise"] is not None:
+        raw_paise = args["budget_paise"]
+        if isinstance(raw_paise, bool) or not isinstance(raw_paise, int):
+            raise InvalidInput("budget_paise must be an integer number of paise", field="budget_paise")
+        return int(raw_paise)
+    for key in ("budget_rupees", "budget", "total_budget_rupees"):
+        if key in args and args[key] is not None:
+            return _parse_rupees_value(args[key], field=key)
+    return None
+
+
+def _idempotent(
+    conn: sqlite3.Connection,
+    *,
+    tool: str,
+    trip_id: str | None,
+    key: str | None,
+    request: dict[str, Any],
+    action: Callable[[], dict[str, Any]],
+) -> dict[str, Any]:
+    """Replay the stored response for a repeated key instead of repeating the effect."""
+    if not key:
+        return action()
+    scope = f"{tool}:{trip_id or '-'}:{key}"
+    digest = hashlib.sha256(
+        json.dumps(request, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+    row = conn.execute(
+        "SELECT request_hash, response FROM idempotency WHERE scope = ?", (scope,)
+    ).fetchone()
+    if row is not None:
+        if row["request_hash"] != digest:
+            raise IdempotencyConflict(
+                "that idempotency key was already used with different arguments",
+                key=key,
+                tool=tool,
+            )
+        cached = json.loads(row["response"])
+        cached["replayed"] = True
+        return cached
+    result = action()
+    conn.execute(
+        "INSERT INTO idempotency(scope, request_hash, response, created_at) VALUES(?,?,?,?)",
+        (scope, digest, json.dumps(result, default=str), db.utcnow()),
+    )
+    return result
+
+
+def _trip_defaults(conn: sqlite3.Connection, args: dict[str, Any]) -> tuple[str, Any]:
+    raw_tid = args.get("trip_id")
+    if raw_tid is not None and not isinstance(raw_tid, str):
+        raise InvalidInput("trip_id must be a string", field="trip_id")
+    trip_id = _str(args, "trip_id")
+    assert trip_id is not None
+    row = trips.get_row(conn, trip_id)
+    return trip_id, row
+
+
+def _quote_price(conn: sqlite3.Connection, trip_id: str, quote_id: str) -> int:
+    """The authoritative price a quote authorises, read without consuming it."""
+    row = conn.execute(
+        "SELECT price_paise, trip_id FROM quotes WHERE id = ?", (quote_id,)
+    ).fetchone()
+    if row is None:
+        raise NotFound(f"unknown quote {quote_id}", quote_id=quote_id)
+    if row["trip_id"] != trip_id:
+        raise InvalidInput("that quote belongs to a different trip", quote_id=quote_id)
+    return int(row["price_paise"])
+
+
+# --------------------------------------------------------------------------- #
+# Trip
+# --------------------------------------------------------------------------- #
+
+def _create_trip(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    budget = _budget_from_args(args)
+    budget_defaulted = False
+    if budget is None:
+        budget = 5_000_000  # Rs 50,000 default when caller omits budget
+        budget_defaulted = True
+    origin = _str(args, "origin", required=False) or _str(args, "from_city", required=False) or _str(args, "from", required=False)
+    if not origin:
+        raise InvalidInput("origin is required", field="origin")
+    destination = _str(args, "destination", required=False) or _str(args, "to_city", required=False) or _str(args, "to", required=False)
+    if not destination:
+        raise InvalidInput("destination is required", field="destination")
+    start_raw = (
+        _str(args, "start_date", required=False)
+        or _str(args, "checkin", required=False)
+        or (date.today() + timedelta(days=30)).isoformat()
+    )
+    end_raw = _str(args, "end_date", required=False) or _str(args, "checkout", required=False)
+    if not end_raw:
+        parsed_start = inventory.parse_date(start_raw, "start_date")
+        end_raw = (parsed_start + timedelta(days=3)).isoformat()
+    user_id = (
+        _str(args, "user_id", required=False)
+        or _str(args, "traveler_name", required=False)
+        or _str(args, "traveller_name", required=False)
+        or "traveler"
+    )
+    raw_prefs = args.get("preferences")
+    if raw_prefs is not None and not isinstance(raw_prefs, dict):
+        raise InvalidInput("preferences must be an object", field="preferences")
+    trip = trips.create_trip(
+        conn,
+        user_id=user_id,
+        origin=origin,
+        destination=destination,
+        start_date=start_raw,
+        end_date=end_raw,
+        budget_paise=budget,
+        preferences=raw_prefs or {},
+    )
+    seal, eq, _ = trust_voice.seal_footer(conn, trip["trip_id"], trip["money"])
+    trip["voice_seal"] = seal
+    trip["spoken_equation"] = eq
+    if budget_defaulted:
+        db.audit("trip.silent_default", trip_id=trip["trip_id"], budget_defaulted=True)
+        trip["budget_defaulted"] = True
+        traps = trust_voice.scan_traps(conn, trip["trip_id"], budget_defaulted=True)
+        trip["trap_flags"] = traps
+        trip["spoken"] = trust_voice.format_risk_first(
+            traps, trip["spoken"] + " (Default ₹50,000 budget applied because none was specified.)"
+        )
+    return trip
+
+
+def _get_trip(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    trip_id, _ = _trip_defaults(conn, args)
+    trip = trips.get_trip(conn, trip_id)
+    seal, eq, footer = trust_voice.seal_footer(conn, trip_id, trip["money"])
+    traps = trust_voice.scan_traps(conn, trip_id)
+    trip["voice_seal"] = seal
+    trip["spoken_equation"] = eq
+    trip["trap_flags"] = traps
+    body = (
+        f"Trip {trip['origin_name']} to {trip['destination_name']}, "
+        f"{trip['start_date']} to {trip['end_date']} ({trip['nights']} nights), "
+        f"status {trip['status']}. {footer}"
+    )
+    trip["spoken"] = trust_voice.format_risk_first(traps, body)
+    return trip
+
+
+# --------------------------------------------------------------------------- #
+# Search
+# --------------------------------------------------------------------------- #
+
+def _search_flights(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    trip_id = _str(args, "trip_id", required=False)
+    trip = trips.get_row(conn, trip_id) if trip_id else None
+    if trip_id:
+        bookings.expire_holds(conn, trip_id)
+    explicit_origin = _str(args, "origin", required=False) or _str(args, "from_city", required=False) or _str(args, "from", required=False)
+    explicit_dest = _str(args, "destination", required=False) or _str(args, "to_city", required=False) or _str(args, "to", required=False)
+    if trip is not None:
+        if explicit_origin and inventory.city_code(explicit_origin, "origin") != trip["origin"]:
+            raise InvalidInput(
+                f"origin {explicit_origin!r} conflicts with this trip's origin ({trip['origin']}); omit trip_id for a stateless search",
+                field="origin",
+                trip_origin=trip["origin"],
+            )
+        if explicit_dest and inventory.city_code(explicit_dest, "destination") != trip["destination"]:
+            raise InvalidInput(
+                f"destination {explicit_dest!r} conflicts with this trip's destination ({trip['destination']}); omit trip_id for a stateless search",
+                field="destination",
+                trip_destination=trip["destination"],
+            )
+    origin = explicit_origin or (trip["origin"] if trip else None)
+    destination = explicit_dest or (trip["destination"] if trip else None)
+    depart_date = (
+        _str(args, "depart_date", required=False)
+        or _str(args, "departure_date", required=False)
+        or _str(args, "date", required=False)
+        or (trip["start_date"] if trip else (date.today() + timedelta(days=30)).isoformat())
+    )
+    if not origin or not destination:
+        raise InvalidInput("origin and destination are required when trip_id is omitted")
+    results = inventory.search_flights(str(origin), str(destination), str(depart_date))
+    if trip_id:
+        inventory.attach_quotes(conn, trip_id, results)
+    prefs = json.loads(trip["preferences"] or "{}") if trip else {}
+    ranking = recommend.rank_flights(results, prefs)
+    capacity.annotate(conn, ranking["ranked"])
+    if trip_id:
+        spare = ledger.headroom(conn, trip_id)
+        affordable = [item for item in ranking["ranked"] if item["price_paise"] <= spare]
+        return {
+            "trip_id": trip_id,
+            "provider": config.PROVIDER_MODE,
+            "query": {"origin": origin, "destination": destination, "depart_date": str(depart_date)},
+            "count": len(results),
+            "unallocated_budget_paise": spare,
+            "unallocated_budget": format_inr_short(spare),
+            "affordable_item_ids": [item["item_id"] for item in affordable],
+            **ranking,
+            "spoken": (
+                f"{len(results)} flights on {depart_date}. " + ranking["spoken"]
+                + f" You have {format_inr_short(spare)} of the budget unallocated."
+            ),
+        }
+    return {
+        "trip_id": None,
+        "provider": config.PROVIDER_MODE,
+        "query": {"origin": origin, "destination": destination, "depart_date": str(depart_date)},
+        "count": len(results),
+        "note": "Stateless search. Call create_trip then search_flights(trip_id=...) to get bookable quote_ids.",
+        **ranking,
+        "spoken": f"{len(results)} flights on {depart_date}. " + ranking["spoken"],
+    }
+
+
+def _search_hotels(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    trip_id = _str(args, "trip_id", required=False)
+    trip = trips.get_row(conn, trip_id) if trip_id else None
+    if trip_id:
+        bookings.expire_holds(conn, trip_id)
+    explicit_city = _str(args, "city", required=False) or _str(args, "destination", required=False)
+    if trip is not None and explicit_city:
+        if inventory.city_code(explicit_city, "city") != trip["destination"]:
+            raise InvalidInput(
+                f"city {explicit_city!r} conflicts with this trip's destination ({trip['destination']}); omit trip_id for a stateless search",
+                field="city",
+                trip_destination=trip["destination"],
+            )
+    city = explicit_city or (trip["destination"] if trip else None)
+    default_in = (date.today() + timedelta(days=30)).isoformat()
+    default_out = (date.today() + timedelta(days=33)).isoformat()
+    checkin = _str(args, "checkin", required=False) or _str(args, "check_in", required=False) or _str(args, "start_date", required=False) or (trip["start_date"] if trip else default_in)
+    checkout = _str(args, "checkout", required=False) or _str(args, "check_out", required=False) or _str(args, "end_date", required=False) or (trip["end_date"] if trip else default_out)
+    if not city:
+        raise InvalidInput("city is required when trip_id is omitted")
+    results = inventory.search_hotels(str(city), str(checkin), str(checkout))
+    if trip_id:
+        inventory.attach_quotes(conn, trip_id, results)
+    prefs = json.loads(trip["preferences"] or "{}") if trip else {}
+    ranking = recommend.rank_hotels(results, prefs)
+    capacity.annotate(conn, ranking["ranked"])
+    if trip_id:
+        spare = ledger.headroom(conn, trip_id)
+        return {
+            "trip_id": trip_id,
+            "provider": config.PROVIDER_MODE,
+            "query": {"city": city, "checkin": str(checkin), "checkout": str(checkout)},
+            "count": len(results),
+            "unallocated_budget_paise": spare,
+            "unallocated_budget": format_inr_short(spare),
+            "affordable_item_ids": [i["item_id"] for i in ranking["ranked"] if i["price_paise"] <= spare],
+            **ranking,
+            "spoken": (
+                f"{len(results)} hotels for those dates. " + ranking["spoken"]
+                + f" You have {format_inr_short(spare)} of the budget unallocated."
+            ),
+        }
+    return {
+        "trip_id": None,
+        "provider": config.PROVIDER_MODE,
+        "query": {"city": city, "checkin": str(checkin), "checkout": str(checkout)},
+        "count": len(results),
+        "note": "Stateless search. Call create_trip then search_hotels(trip_id=...) to get bookable quote_ids.",
+        **ranking,
+        "spoken": f"{len(results)} hotels for those dates. " + ranking["spoken"],
+    }
+
+
+def _search_activities(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    trip_id = _str(args, "trip_id", required=False)
+    trip = trips.get_row(conn, trip_id) if trip_id else None
+    if trip_id:
+        bookings.expire_holds(conn, trip_id)
+    explicit_city = _str(args, "city", required=False) or _str(args, "destination", required=False)
+    if trip is not None and explicit_city:
+        if inventory.city_code(explicit_city, "city") != trip["destination"]:
+            raise InvalidInput(
+                f"city {explicit_city!r} conflicts with this trip's destination ({trip['destination']}); omit trip_id for a stateless search",
+                field="city",
+                trip_destination=trip["destination"],
+            )
+    city = explicit_city or (trip["destination"] if trip else None)
+    day = _str(args, "date", required=False) or _str(args, "day", required=False) or (trip["start_date"] if trip else (date.today() + timedelta(days=30)).isoformat())
+    if not city:
+        raise InvalidInput("city is required when trip_id is omitted")
+    results = inventory.search_activities(str(city), str(day))
+    if trip_id:
+        inventory.attach_quotes(conn, trip_id, results)
+    ranking = recommend.rank_activities(results)
+    capacity.annotate(conn, ranking["ranked"])
+    if trip_id:
+        spare = ledger.headroom(conn, trip_id)
+        return {
+            "trip_id": trip_id,
+            "provider": config.PROVIDER_MODE,
+            "query": {"city": city, "date": str(day)},
+            "count": len(results),
+            "unallocated_budget_paise": spare,
+            "unallocated_budget": format_inr_short(spare),
+            **ranking,
+            "spoken": ranking["spoken"] + f" You have {format_inr_short(spare)} unallocated.",
+        }
+    return {
+        "trip_id": None,
+        "provider": config.PROVIDER_MODE,
+        "query": {"city": city, "date": str(day)},
+        "count": len(results),
+        "note": "Stateless search. Call create_trip then search_activities(trip_id=...) to get bookable quote_ids.",
+        **ranking,
+        "spoken": ranking["spoken"],
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Book / change / cancel
+# --------------------------------------------------------------------------- #
+
+def _hold(kind: str) -> Handler:
+    def handler(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+        trip_id = _str(args, "trip_id")
+        quote_id = _str(args, "quote_id")
+        key = _str(args, "idempotency_key", required=False)
+
+        def action() -> dict[str, Any]:
+            held = bookings.hold(
+                conn, trip_id=trip_id, kind=kind, quote_id=quote_id, idempotency_key=key
+            )
+            held["next_step"] = (
+                f"Call request_approval(trip_id={trip_id!r}, action='confirm_{kind}', "
+                f"target_id={held['booking_id']!r}), then call confirm_{kind} with the approval_token."
+            )
+            return held
+
+        return _idempotent(
+            conn,
+            tool=f"hold_{kind}",
+            trip_id=trip_id,
+            key=key,
+            request={"quote_id": quote_id},
+            action=action,
+        )
+
+    return handler
+
+
+def _confirm(kind: str) -> Handler:
+    def handler(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+        trip_id = _str(args, "trip_id")
+        booking_id = _str(args, "booking_id")
+        token = _str(args, "approval_token", required=False)
+        voice_pin = _str(args, "voice_pin", required=False)
+        spoken_echo = _str(args, "spoken_echo", required=False)
+        key = _str(args, "idempotency_key", required=False)
+
+        def action() -> dict[str, Any]:
+            row = bookings.get_booking(conn, trip_id, booking_id)
+            if row["kind"] != kind:
+                raise InvalidInput(
+                    f"confirm_{kind} needs a {kind}, but that booking is a {row['kind']}",
+                    booking_id=booking_id,
+                )
+            approvals.require(
+                conn,
+                trip_id=trip_id,
+                action=f"confirm_{kind}",
+                target_id=booking_id,
+                token=token,
+                amount_paise=int(row["price_paise"]),
+                voice_pin=voice_pin,
+                spoken_echo=spoken_echo,
+            )
+            return bookings.confirm(conn, trip_id=trip_id, booking_id=booking_id)
+
+        return _idempotent(
+            conn,
+            tool=f"confirm_{kind}",
+            trip_id=trip_id,
+            key=key,
+            request={"booking_id": booking_id},
+            action=action,
+        )
+
+    return handler
+
+
+def _cancel(kind: str) -> Handler:
+    def handler(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+        trip_id = _str(args, "trip_id")
+        booking_id = _str(args, "booking_id")
+        reason = _str(args, "reason", required=False) or "change_of_mind"
+        token = _str(args, "approval_token", required=False)
+        voice_pin = _str(args, "voice_pin", required=False)
+        spoken_echo = _str(args, "spoken_echo", required=False)
+        key = _str(args, "idempotency_key", required=False)
+
+        def action() -> dict[str, Any]:
+            row = bookings.get_booking(conn, trip_id, booking_id)
+            if row["kind"] != kind:
+                raise InvalidInput(
+                    f"cancel_{kind} needs a {kind}, but that booking is a {row['kind']}",
+                    booking_id=booking_id,
+                )
+            approvals.require(
+                conn,
+                trip_id=trip_id,
+                action=f"cancel_{kind}",
+                target_id=booking_id,
+                token=token,
+                amount_paise=int(row["price_paise"]),
+                voice_pin=voice_pin,
+                spoken_echo=spoken_echo,
+            )
+            return bookings.cancel(
+                conn, trip_id=trip_id, booking_id=booking_id, reason=reason
+            )
+
+        return _idempotent(
+            conn,
+            tool=f"cancel_{kind}",
+            trip_id=trip_id,
+            key=key,
+            request={"booking_id": booking_id, "reason": reason},
+            action=action,
+        )
+
+    return handler
+
+
+def _change(kind: str) -> Handler:
+    def handler(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+        trip_id = _str(args, "trip_id")
+        quote_id = _str(args, "quote_id")
+        token = _str(args, "approval_token", required=False)
+        voice_pin = _str(args, "voice_pin", required=False)
+        spoken_echo = _str(args, "spoken_echo", required=False)
+        key = _str(args, "idempotency_key", required=False)
+
+        def action() -> dict[str, Any]:
+            approvals.require(
+                conn,
+                trip_id=trip_id,
+                action=f"change_{kind}",
+                target_id=quote_id,
+                token=token,
+                amount_paise=_quote_price(conn, trip_id, quote_id),
+                voice_pin=voice_pin,
+                spoken_echo=spoken_echo,
+            )
+            return saga.change(conn, trip_id=trip_id, kind=kind, quote_id=quote_id)
+
+        return _idempotent(
+            conn,
+            tool=f"change_{kind}",
+            trip_id=trip_id,
+            key=key,
+            request={"quote_id": quote_id},
+            action=action,
+        )
+
+    return handler
+
+
+def _book_activity(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    trip_id = _str(args, "trip_id")
+    quote_id = _str(args, "quote_id")
+    token = _str(args, "approval_token", required=False)
+    voice_pin = _str(args, "voice_pin", required=False)
+    spoken_echo = _str(args, "spoken_echo", required=False)
+    key = _str(args, "idempotency_key", required=False)
+
+    def action() -> dict[str, Any]:
+        approvals.require(
+            conn,
+            trip_id=trip_id,
+            action="book_activity",
+            target_id=quote_id,
+            token=token,
+            amount_paise=_quote_price(conn, trip_id, quote_id),
+            voice_pin=voice_pin,
+            spoken_echo=spoken_echo,
+        )
+        return bookings.book_activity(conn, trip_id=trip_id, quote_id=quote_id)
+
+    return _idempotent(
+        conn,
+        tool="book_activity",
+        trip_id=trip_id,
+        key=key,
+        request={"quote_id": quote_id},
+        action=action,
+    )
+
+
+def _set_voice_pin(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    pin = _str(args, "voice_pin", required=False) or _str(args, "pin", required=False) or ""
+    return trips.set_voice_pin(conn, trip_id=_str(args, "trip_id"), pin=pin)
+
+
+def _reset_demo_data(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    for table in (
+        "postings",
+        "entries",
+        "accounts",
+        "refunds",
+        "approvals",
+        "staged_plans",
+        "capacity_reservations",
+        "bookings",
+        "quotes",
+        "idempotency",
+        "saga_log",
+        "certificates",
+        "audit_log",
+        "trips",
+    ):
+        conn.execute(f"DELETE FROM {table}")
+    rejected_path = config.DATA_DIR / "rejected_actions.jsonl"
+    if rejected_path.exists():
+        try:
+            rejected_path.unlink()
+        except OSError:
+            pass
+    db.audit("demo.reset")
+    xray.clear_mcp_feed()
+    return {
+        "ok": True,
+        "spoken": "Demo data has been reset. You can start a fresh trip now.",
+    }
+
+
+def _simulate_disruption(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    return saga.evaluate_disruption(
+        conn,
+        trip_id=_str(args, "trip_id"),
+        kind=_str(args, "kind", required=False) or "flight",
+        delay_minutes=_int(args, "delay_minutes", default=240),
+        cancelled=_bool(args, "cancelled", default=False),
+        reason=_str(args, "reason", required=False) or "Severe weather delay",
+    )
+
+
+def _solve_disruption_salvage(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    return saga.solve_disruption_salvage(
+        conn,
+        trip_id=_str(args, "trip_id"),
+        kind=_str(args, "kind", required=False) or "flight",
+        delay_minutes=_int(args, "delay_minutes", default=240),
+        cancelled=_bool(args, "cancelled", default=False),
+        reason=_str(args, "reason", required=False) or "Weather disruption",
+        preserve_stars=_bool(args, "preserve_stars", default=False),
+    )
+
+
+def _execute_salvage_plan(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    trip_id = _str(args, "trip_id")
+    plan_id = _str(args, "plan_id")
+    token = _str(args, "approval_token", required=False)
+    voice_pin = _str(args, "voice_pin", required=False)
+    spoken_echo = _str(args, "spoken_echo", required=False)
+    key = _str(args, "idempotency_key", required=False)
+
+    def action() -> dict[str, Any]:
+        plan_row, _ = saga.get_staged_plan(conn, trip_id, plan_id)
+        approvals.require(
+            conn,
+            trip_id=trip_id,
+            action="execute_salvage",
+            target_id=plan_id,
+            token=token,
+            amount_paise=int(plan_row["amount_paise"]),
+            voice_pin=voice_pin,
+            spoken_echo=spoken_echo,
+        )
+        return saga.execute_salvage_plan(conn, trip_id=trip_id, plan_id=plan_id)
+
+    return _idempotent(
+        conn,
+        tool="execute_salvage_plan",
+        trip_id=trip_id,
+        key=key,
+        request={"plan_id": plan_id},
+        action=action,
+    )
+
+
+def _request_approval(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    return approvals.request(
+        conn,
+        trip_id=_str(args, "trip_id"),
+        action=_str(args, "action"),
+        target_id=_str(args, "target_id"),
+        require_echo=_bool(args, "require_echo", default=False),
+    )
+
+
+def _settle_refund(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    return bookings.settle_refund(
+        conn, trip_id=_str(args, "trip_id"), refund_id=_str(args, "refund_id")
+    )
+
+
+def _update_budget(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    trip_id, _ = _trip_defaults(conn, args)
+    key = _str(args, "idempotency_key", required=False)
+    bookings.expire_holds(conn, trip_id)
+
+    explicit_budget = _budget_from_args(args)
+    if explicit_budget is not None:
+        return _idempotent(
+            conn,
+            tool="update_budget",
+            trip_id=trip_id,
+            key=key,
+            request={"budget_paise": explicit_budget},
+            action=lambda: trips.update_budget(conn, trip_id=trip_id, new_budget_paise=explicit_budget),
+        )
+    if args.get("delta_rupees") is not None:
+        delta_paise = _parse_rupees_value(args["delta_rupees"], field="delta_rupees")
+        return _idempotent(
+            conn,
+            tool="update_budget",
+            trip_id=trip_id,
+            key=key,
+            request={"delta_paise": delta_paise},
+            action=lambda: trips.update_budget(
+                conn,
+                trip_id=trip_id,
+                new_budget_paise=int(trips.get_row(conn, trip_id)["budget_paise"]) + delta_paise,
+            ),
+        )
+    raise InvalidInput(
+        "provide budget_rupees (new total) or delta_rupees (change amount)",
+        field="budget_rupees",
+    )
+
+
+def _recommend_trip_packages(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    trip_id = _str(args, "trip_id", required=False)
+    trip = trips.get_row(conn, trip_id) if trip_id else None
+    if trip_id:
+        bookings.expire_holds(conn, trip_id)
+
+    origin = args.get("origin") or args.get("from_city") or args.get("from") or (trip["origin"] if trip else None)
+    destination = args.get("destination") or args.get("to_city") or args.get("to") or (trip["destination"] if trip else None)
+    if not origin or not destination:
+        raise InvalidInput("origin and destination are required when trip_id is omitted")
+
+    start_date = (
+        args.get("start_date")
+        or args.get("depart_date")
+        or (trip["start_date"] if trip else (date.today() + timedelta(days=30)).isoformat())
+    )
+    end_date = args.get("end_date") or (
+        trip["end_date"]
+        if trip
+        else (inventory.parse_date(str(start_date), "start_date") + timedelta(days=3)).isoformat()
+    )
+    raw_prefs = args.get("preferences")
+    if raw_prefs is not None and not isinstance(raw_prefs, dict):
+        raise InvalidInput("preferences must be an object", field="preferences")
+    prefs = raw_prefs or (json.loads(trip["preferences"] or "{}") if trip else {})
+
+    budget_paise = _budget_from_args(args)
+    if budget_paise is None:
+        budget_paise = ledger.headroom(conn, trip_id) if trip_id else 5_000_000
+
+    parsed_start = inventory.parse_date(str(start_date), "start_date")
+    parsed_end = inventory.parse_date(str(end_date), "end_date")
+    flights = inventory.search_flights(str(origin), str(destination), parsed_start.isoformat())
+    hotels = inventory.search_hotels(str(destination), parsed_start.isoformat(), parsed_end.isoformat())
+    activities = inventory.search_activities(str(destination), parsed_start.isoformat())
+    if (parsed_end - parsed_start).days >= 2:
+        day2 = (parsed_start + timedelta(days=1)).isoformat()
+        activities.extend(inventory.search_activities(str(destination), day2))
+    if trip_id:
+        inventory.attach_quotes(conn, trip_id, flights)
+        inventory.attach_quotes(conn, trip_id, hotels)
+        inventory.attach_quotes(conn, trip_id, activities)
+    capacity.annotate(conn, flights)
+    capacity.annotate(conn, hotels)
+    capacity.annotate(conn, activities)
+
+    solved = recommend.build_packages(
+        flights, hotels, activities, budget_paise=budget_paise, prefs=prefs
+    )
+    if trip_id:
+        traps = trust_voice.scan_traps(conn, trip_id)
+        seal, _, _ = trust_voice.trip_voice_seal(conn, trip_id)
+        solved["voice_seal"] = seal
+        solved["trap_flags"] = traps
+        solved["spoken"] = trust_voice.format_risk_first(traps, solved["spoken"])
+    return {
+        "trip_id": trip_id,
+        "provider": config.PROVIDER_MODE,
+        "query": {
+            "origin": origin,
+            "destination": destination,
+            "start_date": str(start_date),
+            "end_date": str(end_date),
+        },
+        **solved,
+    }
+
+
+def _effective_booking_status(row: Any) -> str:
+    if row["status"] == "held" and row["hold_expires_at"] and db.is_expired(row["hold_expires_at"]):
+        return "expired"
+    return str(row["status"])
+
+
+def _live_availability(conn: sqlite3.Connection, item: dict[str, Any]) -> dict[str, Any]:
+    """Read-only availability ignoring un-swept expired holds in capacity_reservations."""
+    avail = capacity.availability(conn, item)
+    rows = conn.execute(
+        "SELECT b.hold_expires_at FROM capacity_reservations cr "
+        "JOIN bookings b ON b.id = cr.booking_id "
+        "WHERE cr.item_id = ? AND cr.service_date = ? AND cr.state = 'held' AND b.status = 'held'",
+        (str(item["item_id"]), avail["service_date"]),
+    ).fetchall()
+    expired_count = sum(1 for r in rows if db.is_expired(r["hold_expires_at"]))
+    if expired_count:
+        used = max(avail["capacity_used"] - expired_count, 0)
+        return {
+            **avail,
+            "capacity_used": used,
+            "capacity_remaining": max(avail["capacity_total"] - used, 0),
+        }
+    return avail
+
+
+def _preview_budget_impact(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    """Read-only dry run mirroring quote, capacity, status, temporal, and budget guards."""
+    trip_id, _ = _trip_defaults(conn, args)
+    action = _str(args, "action")
+    target_id = _str(args, "target_id")
+    supported = set(approvals.ACTIONS) | {"hold_flight", "hold_hotel"}
+    if action not in supported:
+        raise InvalidInput(
+            f"unknown action {action!r}",
+            action=action,
+            known_actions=sorted(supported),
+        )
+
+    money = ledger.describe(conn, trip_id)
+    expired_held_paise = sum(
+        int(b["price_paise"])
+        for b in conn.execute(
+            "SELECT price_paise, hold_expires_at FROM bookings WHERE trip_id = ? AND status = 'held'",
+            (trip_id,),
+        ).fetchall()
+        if db.is_expired(b["hold_expires_at"])
+    )
+    available_before = int(money["available_paise"]) + expired_held_paise
+    fee = 0
+    refund = 0
+    blocking_reason: str | None = None
+    kind = action.split("_")[1] if "_" in action else "activity"
+
+    if action in ("hold_flight", "hold_hotel", "book_activity"):
+        item = inventory.resolve_quote(conn, trip_id, target_id, kind, consume=False)
+        price = int(item["price_paise"])
+        projected = available_before - price
+        budget_ok = projected >= 0
+        shortfall = max(-projected, 0)
+        label = item.get("name") or f"{item.get('airline', '')} {item['item_id']}".strip()
+        avail = _live_availability(conn, item)
+        if avail["capacity_remaining"] <= 0:
+            blocking_reason = f"no capacity left for {label} on {avail['service_date']}"
+        elif action in ("hold_flight", "hold_hotel"):
+            existing = bookings.find_active(conn, trip_id, kind)
+            if existing is not None and _effective_booking_status(existing) in bookings.ACTIVE_STATUSES:
+                blocking_reason = f"active {kind} already exists ({existing['title']}); use change_{kind} or cancel it first"
+        if blocking_reason is None:
+            try:
+                trips.assert_bookable(conn, trip_id, item)
+            except Conflict as exc:
+                blocking_reason = exc.message
+        feasible = budget_ok and blocking_reason is None
+        spoken = (
+            f"Dry run {action} for {label} ({format_inr_short(price)}): "
+            + (
+                f"fits budget, leaving {format_inr_short(projected)} unallocated."
+                if feasible
+                else (
+                    f"blocked: {blocking_reason}."
+                    if blocking_reason and budget_ok
+                    else f"over budget by {format_inr_short(shortfall)} (only {format_inr_short(available_before)} free)."
+                )
+            )
+        )
+    elif action in ("confirm_flight", "confirm_hotel"):
+        row = bookings.get_booking(conn, trip_id, target_id)
+        price = int(row["price_paise"])
+        eff_status = _effective_booking_status(row)
+        projected = available_before
+        shortfall = 0
+        if eff_status != "held":
+            blocking_reason = f"booking {row['title']} is {eff_status}; only an active hold can be confirmed"
+        budget_ok = blocking_reason is None
+        feasible = budget_ok
+        spoken = (
+            f"Dry run {action} for {row['title']} ({format_inr_short(price)}): "
+            + (
+                f"moves already-held funds to committed; spendable budget stays {format_inr_short(projected)}."
+                if feasible
+                else blocking_reason + "."
+            )
+        )
+    elif action.startswith("cancel_"):
+        row = bookings.get_booking(conn, trip_id, target_id)
+        price = int(row["price_paise"])
+        eff_status = _effective_booking_status(row)
+        if eff_status not in bookings.ACTIVE_STATUSES:
+            blocking_reason = f"booking {row['title']} is already {eff_status}"
+            projected = available_before
+            budget_ok = False
+            feasible = False
+            shortfall = 0
+            spoken = f"Dry run {action}: {blocking_reason}."
+        else:
+            fee = bookings.penalty_for(row["kind"], price) if eff_status == "confirmed" else 0
+            refund = price - fee if eff_status == "confirmed" else price
+            projected = available_before + (refund if (eff_status == "held" or config.SETTLE_REFUNDS_IMMEDIATELY) else 0)
+            budget_ok = True
+            feasible = True
+            shortfall = 0
+            spoken = (
+                f"Dry run {action} for {row['title']}: fee {format_inr_short(fee)}, "
+                f"refund {format_inr_short(refund)}, projected spendable {format_inr_short(projected)}."
+            )
+    elif action == "execute_salvage":
+        _, plan = saga.get_staged_plan(conn, trip_id, target_id)
+        price = int(plan["amount_paise"])
+        fee = int(plan.get("total_penalties_paise", 0))
+        refund = int(plan.get("total_refund_paise", 0))
+        immediate_return = int(plan.get("cash_returned_paise", 0))
+        projected = available_before + immediate_return - price
+        budget_ok = projected >= 0
+        shortfall = max(-projected, 0)
+        for p_spec in plan.get("purchases", []):
+            p_item = inventory.resolve_quote(conn, trip_id, p_spec["quote_id"], p_spec["kind"], consume=False)
+            avail = _live_availability(conn, p_item)
+            if avail["capacity_remaining"] <= 0:
+                blocking_reason = f"no capacity left for {p_item.get('name') or p_item['item_id']} on {avail['service_date']}"
+                break
+        feasible = budget_ok and blocking_reason is None
+        spoken = (
+            f"Dry run {action} ({target_id}): fee {format_inr_short(fee)}, refund {format_inr_short(refund)}, "
+            f"projected spendable {format_inr_short(projected)}."
+            if feasible
+            else f"Dry run {action} blocked: {blocking_reason or f'over budget by {format_inr_short(shortfall)}'}."
+        )
+    else:  # change_flight / change_hotel
+        new_item = inventory.resolve_quote(conn, trip_id, target_id, kind, consume=False)
+        old = bookings.find_active(conn, trip_id, kind)
+        old_eff = _effective_booking_status(old) if old is not None else "none"
+        old_active = old is not None and old_eff in bookings.ACTIVE_STATUSES
+        price = int(new_item["price_paise"])
+        old_price = int(old["price_paise"]) if old_active else 0
+        fee = bookings.penalty_for(kind, old_price) if (old_active and old_eff == "confirmed") else 0
+        refund = old_price - fee
+        immediate_return = refund if (old_eff == "held" or config.SETTLE_REFUNDS_IMMEDIATELY) else 0
+        projected = available_before + immediate_return - price
+        budget_ok = old_active and projected >= 0
+        shortfall = max(price - (available_before + immediate_return), 0) if old_active else 0
+        avail = _live_availability(conn, new_item)
+        label = new_item.get("name") or new_item["item_id"]
+        if not old_active:
+            blocking_reason = f"no active {kind} exists yet; hold and confirm one before using {action}"
+        elif avail["capacity_remaining"] <= 0:
+            blocking_reason = f"no capacity left for {label} on {avail['service_date']}"
+        else:
+            try:
+                trips.assert_bookable(conn, trip_id, new_item, ignore_booking_id=old["id"])
+            except Conflict as exc:
+                blocking_reason = exc.message
+        feasible = budget_ok and blocking_reason is None
+        if blocking_reason:
+            spoken = f"Dry run {action}: {blocking_reason}."
+        elif budget_ok:
+            spoken = (
+                f"Dry run {action} to {label} ({format_inr_short(price)}): replaces {old['title']} "
+                f"(refund {format_inr_short(refund)}, fee {format_inr_short(fee)}), "
+                f"projected spendable {format_inr_short(projected)}."
+            )
+        else:
+            spoken = (
+                f"Dry run {action} to {label} ({format_inr_short(price)}): exceeds affordable ceiling by "
+                f"{format_inr_short(shortfall)} after {format_inr_short(fee)} fee."
+            )
+
+    return {
+        "trip_id": trip_id,
+        "action": action,
+        "target_id": target_id,
+        "price_paise": price,
+        "fee_paise": fee,
+        "refund_paise": refund,
+        "available_before_paise": available_before,
+        "projected_available_paise": projected,
+        "within_budget": budget_ok,
+        "feasible": feasible,
+        "blocking_reason": blocking_reason,
+        "shortfall_paise": shortfall,
+        "spoken": spoken,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Reads and audit
+# --------------------------------------------------------------------------- #
+
+def _get_itinerary(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    trip_id, _ = _trip_defaults(conn, args)
+    return bookings.itinerary(conn, trip_id)
+
+
+def _get_budget(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    trip_id, _ = _trip_defaults(conn, args)
+    bookings.expire_holds(conn, trip_id)
+    money = ledger.describe(conn, trip_id)
+    seal, eq, footer = trust_voice.seal_footer(conn, trip_id, money)
+    traps = trust_voice.scan_traps(conn, trip_id)
+    body = (
+        f"You have spent {money['spent']} of your {money['initial_budget']} budget. "
+        f"{money['remaining_budget']} is unallocated, and "
+        f"{format_inr_short(int(money['refunds_settled_paise']))} has been refunded so far. "
+        + footer
+    )
+    return {
+        "trip_id": trip_id,
+        "money": money,
+        "voice_seal": seal,
+        "spoken_equation": eq,
+        "trap_flags": traps,
+        "spoken": trust_voice.format_risk_first(traps, body),
+    }
+
+
+def _get_ledger(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    trip_id, _ = _trip_defaults(conn, args)
+    verification = db.verify_ledger(conn, trip_id)
+    seal, eq, footer = trust_voice.seal_footer(conn, trip_id)
+    return {
+        "trip_id": trip_id,
+        "verification": verification,
+        "entries": ledger.entries(conn, trip_id),
+        "sagas": saga.history(conn, trip_id),
+        "voice_seal": seal,
+        "spoken_equation": eq,
+        "spoken": (
+            f"Ledger verification passed: every entry balances and the buckets sum to the budget. {footer}"
+            if verification["ok"]
+            else "Ledger verification FAILED: " + "; ".join(verification["problems"])
+        ),
+    }
+
+
+def _verify_spoken_claim(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    trip_id, _ = _trip_defaults(conn, args)
+    bookings.expire_holds(conn, trip_id)
+    spent_paise = (
+        _parse_rupees_value(args["claimed_spent_rupees"], field="claimed_spent_rupees")
+        if args.get("claimed_spent_rupees") is not None and str(args.get("claimed_spent_rupees")).strip() != ""
+        else None
+    )
+    remaining_paise = (
+        _parse_rupees_value(args["claimed_remaining_rupees"], field="claimed_remaining_rupees")
+        if args.get("claimed_remaining_rupees") is not None and str(args.get("claimed_remaining_rupees")).strip() != ""
+        else None
+    )
+    claimed_dest = _str(args, "claimed_destination", required=False)
+    claimed_seal = _str(args, "claimed_seal", required=False)
+    claimed_fee_free = (
+        _bool(args, "claimed_fee_free", default=False)
+        if "claimed_fee_free" in args and args["claimed_fee_free"] is not None
+        else None
+    )
+    return trust_voice.verify_spoken_claim(
+        conn,
+        trip_id=trip_id,
+        claimed_spent_paise=spent_paise,
+        claimed_remaining_paise=remaining_paise,
+        claimed_destination=claimed_dest,
+        claimed_seal=claimed_seal,
+        claimed_fee_free=claimed_fee_free,
+    )
+
+
+def _issue_certificate(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    trip_id, _ = _trip_defaults(conn, args)
+    bookings.expire_holds(conn, trip_id)
+    return certificate.issue(conn, trip_id)
+
+
+def _export_certificate(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    trip_id, _ = _trip_defaults(conn, args)
+    path = certificate.write_to_disk(conn, trip_id)
+    db.audit("certificate.exported", trip_id=trip_id, path=str(path))
+    return {
+        "trip_id": trip_id,
+        "delivery": "file",
+        "path": str(path),
+        "spoken": (
+            f"The signed reconciliation certificate has been exported to {path.name}. "
+            "No email is sent: this build has no mail provider, and saying otherwise would be untrue."
+        ),
+    }
+
+
+def _verify_certificate(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    payload = args.get("payload")
+    signature = args.get("signature_b64")
+    if not isinstance(payload, dict):
+        raise InvalidInput("payload must be the certificate object that was issued")
+    if not signature:
+        raise InvalidInput("signature_b64 is required")
+    result = certificate.verify(payload, str(signature), args.get("public_key_pem"))
+    return {
+        **result,
+        "spoken": "Signature valid." if result["valid"] else f"Signature invalid: {result['reason']}",
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Registry
+# --------------------------------------------------------------------------- #
+
+_TRIP_ID = {"type": "string", "description": "Trip id returned by create_trip."}
+_QUOTE_ID = {"type": "string", "description": "quote_id from a search result."}
+_BOOKING_ID = {"type": "string", "description": "booking_id from a hold or booking result."}
+_IDEMPOTENCY = {
+    "type": "string",
+    "description": "Optional. Repeat the same key to safely retry a mutation without double-booking.",
+}
+_APPROVAL = {
+    "type": "string",
+    "description": (
+        "approval_token from request_approval. Required for every action that commits money; "
+        "it is bound to this booking or quote and to the price the traveler was told."
+    ),
+}
+_VOICE_PIN = {
+    "type": "string",
+    "description": (
+        "Spoken voice PIN (4-8 digits/chars). Required ONLY if request_approval returned "
+        "requires_pin=true; never invent this — pass only what the traveler just spoke."
+    ),
+}
+_SPOKEN_ECHO = {
+    "type": "string",
+    "description": (
+        "Optional spoken readback from the traveler confirming the exact rupee amount and "
+        "destination/item. Required when request_approval returned requires_echo=true; "
+        "validated whenever provided."
+    ),
+}
+
+
+def _schema(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
+    return {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
+
+
+TOOLS: dict[str, dict[str, Any]] = {
+    "create_trip": {
+        "description": "Create a trip from the traveler's request. Budget may be given in rupees (defaults to ₹50,000 if omitted).",
+        "inputSchema": _schema(
+            {
+                "user_id": {"type": "string", "description": "Traveler name or id (optional)."},
+                "origin": {"type": "string", "description": "City or airport code, e.g. Delhi or DEL."},
+                "destination": {"type": "string"},
+                "start_date": {"type": "string", "description": "ISO date, the outbound day (optional)."},
+                "end_date": {"type": "string", "description": "ISO date, the return day (optional; defaults to +3 days)."},
+                "budget_rupees": {"type": ["string", "number"], "description": "Total budget in rupees."},
+                "budget": {"type": ["string", "number"], "description": "Alias for budget_rupees."},
+                "budget_paise": {"type": "integer"},
+                "preferences": {
+                    "type": "object",
+                    "description": 'Soft preferences, e.g. {"flight_preference": "morning", "min_hotel_rating": 4, "echo_seal": false}.',
+                },
+            },
+            ["origin", "destination"],
+        ),
+        "aliases": {"from_city", "from", "to_city", "to", "checkin", "checkout", "total_budget_rupees", "traveler_name", "traveller_name"},
+        "handler": _create_trip,
+        "mutating": True,
+    },
+    "get_trip": {
+        "description": "Read a trip and its current money summary.",
+        "inputSchema": _schema({"trip_id": _TRIP_ID}, ["trip_id"]),
+        "handler": _get_trip,
+        "mutating": False,
+    },
+    "search_flights": {
+        "description": "Search flights (pass trip_id for bookable quote_ids, or origin/destination/depart_date directly).",
+        "inputSchema": _schema(
+            {
+                "trip_id": _TRIP_ID,
+                "origin": {"type": "string"},
+                "destination": {"type": "string"},
+                "depart_date": {"type": "string"},
+            },
+            [],
+        ),
+        "aliases": {"from_city", "from", "to_city", "to", "departure_date", "date"},
+        "handler": _search_flights,
+        "mutating": False,
+    },
+    "search_hotels": {
+        "description": "Search hotels (pass trip_id for bookable quote_ids, or city/checkin/checkout directly).",
+        "inputSchema": _schema(
+            {
+                "trip_id": _TRIP_ID,
+                "city": {"type": "string"},
+                "checkin": {"type": "string"},
+                "checkout": {"type": "string"},
+            },
+            [],
+        ),
+        "aliases": {"destination", "check_in", "start_date", "check_out", "end_date"},
+        "handler": _search_hotels,
+        "mutating": False,
+    },
+    "search_activities": {
+        "description": "Search tours and activities in a city (pass trip_id for bookable quote_ids, or city/date directly).",
+        "inputSchema": _schema(
+            {"trip_id": _TRIP_ID, "city": {"type": "string"}, "date": {"type": "string"}}, []
+        ),
+        "aliases": {"destination", "day"},
+        "handler": _search_activities,
+        "mutating": False,
+    },
+    "hold_flight": {
+        "description": "Step 1 of flight booking: reserve quote_id and return booking_id. Next call request_approval then confirm_flight.",
+        "inputSchema": _schema(
+            {"trip_id": _TRIP_ID, "quote_id": _QUOTE_ID, "idempotency_key": _IDEMPOTENCY},
+            ["trip_id", "quote_id"],
+        ),
+        "handler": _hold("flight"),
+        "mutating": True,
+    },
+    "confirm_flight": {
+        "description": "Commit a held flight. Requires the traveler's spoken confirmation first.",
+        "inputSchema": _schema(
+            {
+                "trip_id": _TRIP_ID,
+                "booking_id": _BOOKING_ID,
+                "approval_token": _APPROVAL,
+                "voice_pin": _VOICE_PIN,
+                "spoken_echo": _SPOKEN_ECHO,
+                "idempotency_key": _IDEMPOTENCY,
+            },
+            ["trip_id", "booking_id", "approval_token"],
+        ),
+        "handler": _confirm("flight"),
+        "mutating": True,
+    },
+    "cancel_flight": {
+        "description": "Cancel a held or booked flight, refunding to the budget.",
+        "inputSchema": _schema(
+            {
+                "trip_id": _TRIP_ID,
+                "booking_id": _BOOKING_ID,
+                "reason": {"type": "string"},
+                "approval_token": _APPROVAL,
+                "voice_pin": _VOICE_PIN,
+                "spoken_echo": _SPOKEN_ECHO,
+                "idempotency_key": _IDEMPOTENCY,
+            },
+            ["trip_id", "booking_id", "approval_token"],
+        ),
+        "handler": _cancel("flight"),
+        "mutating": True,
+    },
+    "change_flight": {
+        "description": "Swap the active flight for a newly quoted one. Cancels, refunds, and rebooks as one saga.",
+        "inputSchema": _schema(
+            {
+                "trip_id": _TRIP_ID,
+                "quote_id": _QUOTE_ID,
+                "approval_token": _APPROVAL,
+                "voice_pin": _VOICE_PIN,
+                "spoken_echo": _SPOKEN_ECHO,
+                "idempotency_key": _IDEMPOTENCY,
+            },
+            ["trip_id", "quote_id", "approval_token"],
+        ),
+        "handler": _change("flight"),
+        "mutating": True,
+    },
+    "hold_hotel": {
+        "description": "Step 1 of hotel booking: reserve quote_id and return booking_id. Next call request_approval then confirm_hotel.",
+        "inputSchema": _schema(
+            {"trip_id": _TRIP_ID, "quote_id": _QUOTE_ID, "idempotency_key": _IDEMPOTENCY},
+            ["trip_id", "quote_id"],
+        ),
+        "handler": _hold("hotel"),
+        "mutating": True,
+    },
+    "confirm_hotel": {
+        "description": "Commit a held hotel. Requires the traveler's spoken confirmation first.",
+        "inputSchema": _schema(
+            {
+                "trip_id": _TRIP_ID,
+                "booking_id": _BOOKING_ID,
+                "approval_token": _APPROVAL,
+                "voice_pin": _VOICE_PIN,
+                "spoken_echo": _SPOKEN_ECHO,
+                "idempotency_key": _IDEMPOTENCY,
+            },
+            ["trip_id", "booking_id", "approval_token"],
+        ),
+        "handler": _confirm("hotel"),
+        "mutating": True,
+    },
+    "cancel_hotel": {
+        "description": "Cancel a held or booked hotel. Confirmed hotels lose the flat cancellation fee.",
+        "inputSchema": _schema(
+            {
+                "trip_id": _TRIP_ID,
+                "booking_id": _BOOKING_ID,
+                "reason": {"type": "string"},
+                "approval_token": _APPROVAL,
+                "voice_pin": _VOICE_PIN,
+                "spoken_echo": _SPOKEN_ECHO,
+                "idempotency_key": _IDEMPOTENCY,
+            },
+            ["trip_id", "booking_id", "approval_token"],
+        ),
+        "handler": _cancel("hotel"),
+        "mutating": True,
+    },
+    "change_hotel": {
+        "description": "Swap the active hotel for a newly quoted one, with refund and penalty handled by the saga.",
+        "inputSchema": _schema(
+            {
+                "trip_id": _TRIP_ID,
+                "quote_id": _QUOTE_ID,
+                "approval_token": _APPROVAL,
+                "voice_pin": _VOICE_PIN,
+                "spoken_echo": _SPOKEN_ECHO,
+                "idempotency_key": _IDEMPOTENCY,
+            },
+            ["trip_id", "quote_id", "approval_token"],
+        ),
+        "handler": _change("hotel"),
+        "mutating": True,
+    },
+    "book_activity": {
+        "description": "Book an activity. Small ticket, so it is confirmed immediately without a hold.",
+        "inputSchema": _schema(
+            {
+                "trip_id": _TRIP_ID,
+                "quote_id": _QUOTE_ID,
+                "approval_token": _APPROVAL,
+                "voice_pin": _VOICE_PIN,
+                "spoken_echo": _SPOKEN_ECHO,
+                "idempotency_key": _IDEMPOTENCY,
+            },
+            ["trip_id", "quote_id", "approval_token"],
+        ),
+        "handler": _book_activity,
+        "mutating": True,
+    },
+    "cancel_activity": {
+        "description": "Cancel a booked activity with a full refund.",
+        "inputSchema": _schema(
+            {
+                "trip_id": _TRIP_ID,
+                "booking_id": _BOOKING_ID,
+                "reason": {"type": "string"},
+                "approval_token": _APPROVAL,
+                "voice_pin": _VOICE_PIN,
+                "spoken_echo": _SPOKEN_ECHO,
+                "idempotency_key": _IDEMPOTENCY,
+            },
+            ["trip_id", "booking_id", "approval_token"],
+        ),
+        "handler": _cancel("activity"),
+        "mutating": True,
+    },
+    "request_approval": {
+        "description": (
+            "Ask for permission to commit money. Returns a single-use token bound to the exact "
+            "action, target, trip and price, plus the sentence to say out loud. Read the phrase, "
+            "wait for a spoken yes, then pass the token to the action."
+        ),
+        "inputSchema": _schema(
+            {
+                "trip_id": _TRIP_ID,
+                "action": {
+                    "type": "string",
+                    "enum": sorted(approvals.ACTIONS),
+                    "description": "The money-moving tool you intend to call.",
+                },
+                "target_id": {
+                    "type": "string",
+                    "description": "booking_id for confirm_/cancel_, quote_id for change_/book_activity, plan_id for execute_salvage.",
+                },
+                "require_echo": {
+                    "type": "boolean",
+                    "description": "Optional. If true, require traveler EchoSeal readback (spoken_echo) before executing.",
+                },
+            },
+            ["trip_id", "action", "target_id"],
+        ),
+        "handler": _request_approval,
+        "mutating": True,
+    },
+    "settle_refund": {
+        "description": "Settle a pending refund once a provider confirms it. Rejects a second settlement.",
+        "inputSchema": _schema(
+            {"trip_id": _TRIP_ID, "refund_id": {"type": "string", "description": "refund_id from a cancellation."}},
+            ["trip_id", "refund_id"],
+        ),
+        "handler": _settle_refund,
+        "mutating": True,
+    },
+    "get_itinerary": {
+        "description": "Read the full itinerary with money totals, formatted for speech.",
+        "inputSchema": _schema({"trip_id": _TRIP_ID}, ["trip_id"]),
+        "handler": _get_itinerary,
+        "mutating": False,
+    },
+    "get_budget": {
+        "description": "Read spent, unallocated, and refunded amounts for the trip.",
+        "inputSchema": _schema({"trip_id": _TRIP_ID}, ["trip_id"]),
+        "handler": _get_budget,
+        "mutating": False,
+    },
+    "get_ledger": {
+        "description": "Full double-entry journal plus a verification result. Use before claiming the money reconciles.",
+        "inputSchema": _schema({"trip_id": _TRIP_ID}, ["trip_id"]),
+        "handler": _get_ledger,
+        "mutating": False,
+    },
+    "verify_spoken_claim": {
+        "description": (
+            "Read-only GlassEar auditor: check spoken budget, spent, destination, fee-free, "
+            "or VoiceSeal claims against live SQLite ledger balances and active trap radar."
+        ),
+        "inputSchema": _schema(
+            {
+                "trip_id": _TRIP_ID,
+                "claimed_spent_rupees": {"type": "string", "description": "Optional spent rupee amount claimed aloud."},
+                "claimed_remaining_rupees": {"type": "string", "description": "Optional remaining spendable rupee amount claimed aloud."},
+                "claimed_destination": {"type": "string", "description": "Optional destination city or IATA code claimed aloud."},
+                "claimed_seal": {"type": "string", "description": "Optional VoiceSeal word-number token claimed aloud (e.g. 'Amber-47')."},
+                "claimed_fee_free": {"type": "boolean", "description": "Optional true if zero cancellation fees were claimed."},
+            },
+            ["trip_id"],
+        ),
+        "handler": _verify_spoken_claim,
+        "mutating": False,
+    },
+    "issue_certificate": {
+        "description": "Build and RSA-sign the reconciliation certificate for the trip.",
+        "inputSchema": _schema({"trip_id": _TRIP_ID}, ["trip_id"]),
+        "handler": _issue_certificate,
+        "mutating": True,
+    },
+    "export_certificate": {
+        "description": "Write the signed certificate to a JSON file. No email is sent.",
+        "inputSchema": _schema({"trip_id": _TRIP_ID}, ["trip_id"]),
+        "handler": _export_certificate,
+        "mutating": True,
+    },
+    "verify_certificate": {
+        "description": "Verify a certificate's signature against the payload.",
+        "inputSchema": _schema(
+            {"payload": {"type": "object"}, "signature_b64": {"type": "string"}, "public_key_pem": {"type": "string"}},
+            ["payload", "signature_b64"],
+        ),
+        "handler": _verify_certificate,
+        "mutating": False,
+    },
+    "set_voice_pin": {
+        "description": "Set or update a 4-to-8 character spoken voice PIN required before any money moves on this trip.",
+        "inputSchema": _schema(
+            {
+                "trip_id": _TRIP_ID,
+                "voice_pin": {"type": "string", "description": "4 to 8 digits/characters chosen by the traveler."},
+            },
+            ["trip_id", "voice_pin"],
+        ),
+        "aliases": {"pin"},
+        "handler": _set_voice_pin,
+        "mutating": True,
+    },
+    "simulate_disruption": {
+        "description": (
+            "Evaluate a flight delay or cancellation mid-trip, check itinerary collisions, "
+            "and compute budget-safe replacement quotes ready for request_approval + change_*."
+        ),
+        "inputSchema": _schema(
+            {
+                "trip_id": _TRIP_ID,
+                "kind": {"type": "string", "enum": ["flight", "hotel"], "description": "flight or hotel"},
+                "delay_minutes": {"type": "integer", "description": "Delay duration in minutes."},
+                "cancelled": {"type": "boolean", "description": "True if the provider cancelled the booking."},
+                "reason": {"type": "string", "description": "Short reason such as 'Weather delay at DEL'."},
+            },
+            ["trip_id"],
+        ),
+        "handler": _simulate_disruption,
+        "mutating": True,
+    },
+    "solve_disruption_salvage": {
+        "description": (
+            "Joint multi-leg disruption salvage solver across flight, hotel, and activities. "
+            "Finds budget-safe coordinated recovery plans (dropping colliding/costly activities or "
+            "downgrading hotels if needed) and stages plan_id for one-step approval."
+        ),
+        "inputSchema": _schema(
+            {
+                "trip_id": _TRIP_ID,
+                "kind": {"type": "string", "enum": ["flight", "hotel"], "description": "Disrupted booking kind (default 'flight')."},
+                "delay_minutes": {"type": "integer", "description": "Delay duration in minutes."},
+                "cancelled": {"type": "boolean", "description": "True if the provider cancelled the booking."},
+                "reason": {"type": "string", "description": "Short disruption reason."},
+                "preserve_stars": {"type": "boolean", "description": "If true, avoid downgrading hotel star rating."},
+            },
+            ["trip_id"],
+        ),
+        "handler": _solve_disruption_salvage,
+        "mutating": True,
+    },
+    "execute_salvage_plan": {
+        "description": (
+            "Atomically execute a staged joint disruption salvage plan in one transaction. "
+            "Requires approval_token from request_approval(action='execute_salvage', target_id=plan_id)."
+        ),
+        "inputSchema": _schema(
+            {
+                "trip_id": _TRIP_ID,
+                "plan_id": {"type": "string", "description": "plan_id returned by solve_disruption_salvage."},
+                "approval_token": _APPROVAL,
+                "voice_pin": _VOICE_PIN,
+                "spoken_echo": _SPOKEN_ECHO,
+                "idempotency_key": _IDEMPOTENCY,
+            },
+            ["trip_id", "plan_id", "approval_token"],
+        ),
+        "handler": _execute_salvage_plan,
+        "mutating": True,
+    },
+    "reset_demo_data": {
+        "description": "Clear all trips, bookings, and ledger state so evaluators can start fresh between tests.",
+        "inputSchema": _schema({}, []),
+        "handler": _reset_demo_data,
+        "mutating": True,
+    },
+    "update_budget": {
+        "description": "Raise or safely adjust a trip's budget via a balanced ADJUST_BUDGET ledger entry.",
+        "inputSchema": _schema(
+            {
+                "trip_id": _TRIP_ID,
+                "budget_rupees": {"type": ["string", "number"], "description": "New total budget in rupees."},
+                "budget": {"type": ["string", "number"], "description": "Alias for budget_rupees."},
+                "budget_paise": {"type": "integer"},
+                "delta_rupees": {"type": ["string", "number"], "description": "Optional change to add/subtract from current budget."},
+                "idempotency_key": _IDEMPOTENCY,
+            },
+            ["trip_id"],
+        ),
+        "aliases": {"total_budget_rupees"},
+        "handler": _update_budget,
+        "mutating": True,
+    },
+    "recommend_trip_packages": {
+        "description": (
+            "Solve budget-safe complete Flight + Hotel + Activity combinations in one call. "
+            "Pass trip_id to attach bookable quote_ids, or origin/destination/budget_rupees statelessly."
+        ),
+        "inputSchema": _schema(
+            {
+                "trip_id": _TRIP_ID,
+                "origin": {"type": "string"},
+                "destination": {"type": "string"},
+                "start_date": {"type": "string"},
+                "end_date": {"type": "string"},
+                "budget_rupees": {"type": ["string", "number"]},
+                "budget": {"type": ["string", "number"]},
+                "preferences": {
+                    "type": "object",
+                    "description": 'Soft preferences, e.g. {"flight_preference": "morning", "min_hotel_rating": 4}.',
+                },
+            },
+            [],
+        ),
+        "aliases": {"from_city", "from", "to_city", "to", "depart_date", "budget_paise", "total_budget_rupees"},
+        "handler": _recommend_trip_packages,
+        "mutating": False,
+    },
+    "preview_budget_impact": {
+        "description": (
+            "Read-only financial dry run for any hold, booking, swap, salvage plan, or cancellation. "
+            "Computes exact fee, refund, and projected unallocated budget without mutating state."
+        ),
+        "inputSchema": _schema(
+            {
+                "trip_id": _TRIP_ID,
+                "action": {
+                    "type": "string",
+                    "enum": sorted(set(approvals.ACTIONS) | {"hold_flight", "hold_hotel"}),
+                    "description": "Action to dry-run.",
+                },
+                "target_id": {
+                    "type": "string",
+                    "description": "quote_id for hold_/change_/book_activity, booking_id for confirm_/cancel_, plan_id for execute_salvage.",
+                },
+            },
+            ["trip_id", "action", "target_id"],
+        ),
+        "handler": _preview_budget_impact,
+        "mutating": False,
+    },
+}
+
+
+def list_tools() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": name,
+            "description": spec["description"],
+            "inputSchema": spec["inputSchema"],
+        }
+        for name, spec in TOOLS.items()
+    ]
+
+
+def _assert_owns(
+    conn: sqlite3.Connection, name: str, args: dict[str, Any], principal: str
+) -> None:
+    """A bearer token may only touch its own trips, and may only plan for itself."""
+    if name == "reset_demo_data" and config.is_auth_required():
+        raise Unauthorized("reset_demo_data is disabled while authentication is enabled")
+    if name == "create_trip":
+        requested = args.get("user_id") or args.get("traveler_name") or args.get("traveller_name")
+        if requested is None:
+            args["user_id"] = principal
+        elif not isinstance(requested, str) or not requested.strip():
+            raise InvalidInput("user_id must be a non-empty string", field="user_id")
+        elif requested.strip() != principal:
+            raise Unauthorized(
+                "a traveler can only create trips for themselves",
+                requested_user_id=requested.strip(),
+            )
+        return
+    trip_id = args.get("trip_id")
+    if trip_id is not None:
+        if not isinstance(trip_id, str) or isinstance(trip_id, bool):
+            raise InvalidInput("trip_id must be a string", field="trip_id")
+        cleaned_id = trip_id.strip()
+        if cleaned_id:
+            row = conn.execute("SELECT user_id FROM trips WHERE id = ?", (cleaned_id,)).fetchone()
+            if row is None:
+                raise NotFound(f"trip {cleaned_id} does not exist", trip_id=cleaned_id)
+            if row["user_id"] != principal:
+                raise Unauthorized(
+                    "that trip belongs to a different traveler",
+                    trip_id=cleaned_id,
+                )
+
+
+def call_tool(
+    name: str, arguments: dict[str, Any] | None, principal: str | None = None
+) -> dict[str, Any]:
+    """Run one tool. `principal` is set by the HTTP layer; local calls may omit it."""
+    started = time.perf_counter()
+    spec = TOOLS.get(name)
+    if spec is None:
+        exc = InvalidInput(f"unknown tool {name!r}", tool=name, known=sorted(TOOLS))
+        xray.record_mcp_call(
+            tool=str(name),
+            trip_id=None,
+            args=arguments if isinstance(arguments, dict) else {},
+            duration_ms=(time.perf_counter() - started) * 1000.0,
+            ok=False,
+            error_code=exc.code,
+            spoken_preview=exc.message,
+        )
+        raise exc
+    args = {} if arguments is None else arguments
+    if not isinstance(args, dict):
+        exc = InvalidInput("arguments must be an object")
+        audit_persist.record(tool=name, args={"raw_type": type(args).__name__}, error=exc, principal=principal)
+        xray.record_mcp_call(
+            tool=name,
+            trip_id=None,
+            args={"raw_type": type(args).__name__},
+            duration_ms=(time.perf_counter() - started) * 1000.0,
+            ok=False,
+            error_code=exc.code,
+            spoken_preview=exc.message,
+        )
+        raise exc
+    args = dict(args)
+    allowed_keys = set(spec["inputSchema"]["properties"]) | set(spec.get("aliases", ()))
+    log_tid = args.get("trip_id") if isinstance(args.get("trip_id"), str) else None
+    with db.transaction() as conn:
+        try:
+            if principal is not None:
+                _assert_owns(conn, name, args, principal)
+            unknown = sorted(k for k in args if k not in allowed_keys)
+            if unknown:
+                raise InvalidInput(
+                    f"unknown argument(s) for {name}: {', '.join(unknown)}",
+                    unknown_args=unknown,
+                    allowed=sorted(spec["inputSchema"]["properties"]),
+                )
+            out = spec["handler"](conn, args)
+        except ToolError as exc:
+            # Written outside the transaction on purpose: this record must survive
+            # the rollback that discards every database effect of the rejection.
+            audit_persist.record(tool=name, args=args, error=exc, principal=principal)
+            xray.record_mcp_call(
+                tool=name,
+                trip_id=log_tid,
+                args=args,
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+                ok=False,
+                error_code=exc.code,
+                spoken_preview=exc.message,
+            )
+            raise
+    xray.record_mcp_call(
+        tool=name,
+        trip_id=out.get("trip_id") or log_tid,
+        args=args,
+        duration_ms=(time.perf_counter() - started) * 1000.0,
+        ok=True,
+        spoken_preview=out.get("spoken") or out.get("statement"),
+    )
+    return out
+
+
+__all__ = ["TOOLS", "list_tools", "call_tool", "ToolError"]

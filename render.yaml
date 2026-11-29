@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: voice-trip-planner-mcp
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: TRIP_PUBLIC_MCP
+        value: "1"
+      - key: TRIP_DATA_DIR
+        value: /tmp/voice-trip-data
+      - key: TRIP_KEYS_DIR
+        value: /tmp/voice-trip-keys
+      - key: TRIP_DB
+        value: /tmp/voice-trip-data/trip.db
