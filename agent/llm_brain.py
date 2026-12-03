@@ -21,6 +21,7 @@ import json
 import os
 import re
 import sys
+import time
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -57,12 +58,19 @@ def load_dotenv(path: Path | None = None) -> int:
     return loaded
 
 DEFAULT_MODELS = {
+    "groq": "openai/gpt-oss-120b",
     "gemini": "gemini-flash-latest",
     "openrouter": "google/gemini-3.8-flash",
     "openai": "gpt-4o-mini",
+    "ollama": "qwen2.5:7b",
 }
 
 FALLBACK_MODELS: dict[str, tuple[str, ...]] = {
+    "groq": (
+        "openai/gpt-oss-120b",
+        "qwen/qwen3.8-27b",
+        "openai/gpt-oss-20b",
+    ),
     "gemini": (
         "gemini-flash-latest",
         "gemini-flash-lite-latest",
@@ -77,13 +85,19 @@ FALLBACK_MODELS: dict[str, tuple[str, ...]] = {
         "google/gemini-2.5-flash",
     ),
     "openai": ("gpt-4o-mini",),
+    "ollama": (
+        "qwen2.5:7b",
+        "qwen3:8b",
+    ),
 }
 
-RETRIABLE_STATUS_CODES = {404, 429, 500, 502, 503, 504}
+RETRIABLE_STATUS_CODES = {404, 413, 429, 500, 502, 503, 504}
 
 DEFAULT_URLS = {
+    "groq": "https://api.groq.com/openai/v1/chat/completions",
     "openrouter": "https://openrouter.ai/api/v1/chat/completions",
     "openai": "https://api.openai.com/v1/chat/completions",
+    "ollama": "http://127.0.0.1:11434/v1/chat/completions",
 }
 
 ToolTraceCallback = Callable[[str, dict[str, Any], dict[str, Any], bool], None]
@@ -113,22 +127,38 @@ def resolve_llm_config(
     chosen_model = (model or os.environ.get("TRIP_LLM_MODEL") or "").strip()
     chosen_url = (base_url or os.environ.get("TRIP_LLM_BASE_URL") or "").strip() or None
 
+    groq_key = api_key or os.environ.get("GROQ_API_KEY")
     gemini_key = api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
     openrouter_key = api_key or os.environ.get("OPENROUTER_API_KEY")
     openai_key = api_key or os.environ.get("OPENAI_API_KEY")
+    ollama_model = (os.environ.get("OLLAMA_MODEL") or "").strip()
+    ollama_url = (os.environ.get("OLLAMA_BASE_URL") or "").strip()
 
     if requested == "auto":
-        if gemini_key:
+        if groq_key:
+            requested = "groq"
+        elif gemini_key:
             requested = "gemini"
         elif openrouter_key:
             requested = "openrouter"
         elif openai_key:
             requested = "openai"
+        elif ollama_model or ollama_url:
+            requested = "ollama"
         else:
             raise LLMConfigError(
-                "No LLM API key found. Set GEMINI_API_KEY (or GOOGLE_API_KEY) or OPENROUTER_API_KEY."
+                "No LLM API key found. Set GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, or TRIP_LLM_PROVIDER=ollama."
             )
 
+    if requested == "groq":
+        if not groq_key:
+            raise LLMConfigError("GROQ_API_KEY is required for provider='groq'.")
+        return LLMConfig(
+            provider="groq",
+            api_key=groq_key,
+            model=chosen_model or DEFAULT_MODELS["groq"],
+            base_url=chosen_url or DEFAULT_URLS["groq"],
+        )
     if requested == "gemini":
         if not gemini_key:
             raise LLMConfigError("GEMINI_API_KEY or GOOGLE_API_KEY is required for provider='gemini'.")
@@ -149,7 +179,16 @@ def resolve_llm_config(
             model=chosen_model or DEFAULT_MODELS[requested],
             base_url=chosen_url or DEFAULT_URLS[requested],
         )
-    raise LLMConfigError(f"Unsupported LLM provider {requested!r}; choose auto, gemini, openrouter, or openai.")
+    if requested == "ollama":
+        return LLMConfig(
+            provider="ollama",
+            api_key=api_key or os.environ.get("OLLAMA_API_KEY") or "ollama",
+            model=chosen_model or ollama_model or DEFAULT_MODELS["ollama"],
+            base_url=chosen_url or ollama_url or DEFAULT_URLS["ollama"],
+        )
+    raise LLMConfigError(
+        f"Unsupported LLM provider {requested!r}; choose auto, groq, gemini, openrouter, openai, or ollama."
+    )
 
 
 def load_system_prompt(*, user_id: str, today: date) -> str:
@@ -158,7 +197,8 @@ def load_system_prompt(*, user_id: str, today: date) -> str:
     runtime = (
         "\n\n## Runtime session context\n"
         f"- Today's date is {today.isoformat()} ({today.strftime('%A')}). "
-        "Resolve spoken dates like 'May 1' to the next upcoming ISO date (YYYY-MM-DD).\n"
+        "Resolve spoken dates like 'December 20' to the next upcoming ISO date (YYYY-MM-DD). "
+        "NEVER invent, guess, or default travel dates or cities if the traveler has not spoken them yet.\n"
         f"- The authenticated traveler `user_id` for `create_trip` is `{user_id}`.\n"
         "- Available cities include 59 domestic and international hubs (Delhi, Mumbai, Goa, "
         "Bengaluru, Jaipur, Udaipur, Jodhpur, Jaisalmer, Kochi, Hyderabad, Chennai, Kolkata, "
@@ -174,6 +214,113 @@ def load_system_prompt(*, user_id: str, today: date) -> str:
         "- Never claim a receipt was emailed; `export_certificate` saves a local JSON file."
     )
     return base + runtime
+
+
+def load_compact_system_prompt(*, user_id: str, today: date) -> str:
+    """Concise prompt for tight-TPM OpenAI-compatible tiers like Groq."""
+    return (
+        "You are a screenless voice travel assistant using MCP tools. Speak plain short English sentences, "
+        "no markdown/bullets/emojis, amounts in rupees (not paise).\n"
+        f"Today: {today.isoformat()} ({today.strftime('%A')}). user_id for create_trip: `{user_id}`.\n"
+        "Rules:\n"
+        "1. NEVER invent or default missing origin, destination, dates, or budget; ask one question at a time until spoken.\n"
+        "2. Resolve spoken dates (e.g. 'December 20') to next upcoming YYYY-MM-DD.\n"
+        "3. Never state prices or balances not returned by tools. Always search before holding/booking to get quote_id.\n"
+        "4. Present 2-3 numbered options (Option 1, Option 2, Option 3) for flights and hotels using tool explanations.\n"
+        "5. Hold vs Confirm: If user says hold and show hotels first, call hold_flight WITHOUT request_approval, then search_hotels. "
+        "After update_budget, immediately re-search hotels/flights instead of revisiting an older hold.\n"
+        "6. Money safety: Call request_approval first, read back its exact `phrase`, wait for clear yes, then pass `approval_token` "
+        "(and spoken `voice_pin` if `requires_pin: true`, never guess PIN). Use change_flight/change_hotel for swaps, "
+        "get_itinerary + issue_certificate + export_certificate when wrapping up (never claim email sent)."
+    )
+
+
+_PRE_TRIP_TOOLS = frozenset(
+    {"create_trip", "search_flights", "search_hotels", "search_activities", "recommend_trip_packages"}
+)
+_IN_TRIP_TOOLS = _PRE_TRIP_TOOLS | frozenset(
+    {
+        "get_trip",
+        "hold_flight",
+        "hold_hotel",
+        "book_activity",
+        "request_approval",
+        "confirm_flight",
+        "confirm_hotel",
+        "cancel_flight",
+        "cancel_hotel",
+        "cancel_activity",
+        "change_flight",
+        "change_hotel",
+        "update_budget",
+        "get_budget",
+        "get_itinerary",
+        "get_ledger",
+        "issue_certificate",
+        "export_certificate",
+        "simulate_disruption",
+        "solve_disruption_salvage",
+        "execute_salvage_plan",
+        "set_voice_pin",
+    }
+)
+
+
+def _minimize_json_schema(schema: Any) -> Any:
+    if isinstance(schema, list):
+        return [_minimize_json_schema(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    out: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key in ("additionalProperties", "description", "title", "default"):
+            continue
+        if key == "properties" and isinstance(value, dict):
+            out[key] = {k: _minimize_json_schema(v) for k, v in value.items()}
+        elif isinstance(value, (dict, list)):
+            out[key] = _minimize_json_schema(value)
+        else:
+            out[key] = value
+    return out
+
+
+def _compact_tool_result(name: str, result: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(result, dict) or result.get("isError"):
+        return result
+    if name in ("search_flights", "search_hotels", "search_activities") and "ranked" in result:
+        keep_keys = (
+            "item_id",
+            "quote_id",
+            "name",
+            "airline",
+            "number",
+            "origin",
+            "destination",
+            "depart_at",
+            "arrive_at",
+            "price",
+            "rating",
+            "area",
+            "nights",
+            "capacity_remaining",
+        )
+        ranked = [
+            {k: item[k] for k in keep_keys if k in item}
+            for item in (result.get("ranked") or [])[:4]
+            if isinstance(item, dict)
+        ]
+        rec = result.get("recommended")
+        rec_short = {k: rec[k] for k in keep_keys if isinstance(rec, dict) and k in rec} if rec else None
+        out = {
+            "count": result.get("count", len(ranked)),
+            "recommended": rec_short,
+            "ranked": ranked,
+            "explanation": result.get("explanation"),
+        }
+        if result.get("warnings"):
+            out["warnings"] = result["warnings"]
+        return out
+    return result
 
 
 def sanitize_schema_for_gemini(schema: Any) -> Any:
@@ -226,8 +373,9 @@ def sanitize_schema_for_gemini(schema: Any) -> Any:
 
 
 def clean_for_speech(text: str) -> str:
-    """Strip stray markdown formatting so replies read cleanly aloud."""
-    cleaned = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+    """Strip stray thinking tags or markdown formatting so replies read cleanly aloud."""
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+    cleaned = re.sub(r"\*\*(.+?)\*\*", r"\1", cleaned)
     cleaned = re.sub(r"__(.+?)__", r"\1", cleaned)
     cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
     cleaned = re.sub(r"(?m)^\s*[-*•]\s+", "", cleaned)
@@ -261,7 +409,7 @@ class LLMBrain:
         api_key: str | None = None,
         base_url: str | None = None,
         max_tool_rounds: int = 10,
-        timeout: float = 8.0,
+        timeout: float = 20.0,
         http_client: httpx.Client | None = None,
         on_tool_call: ToolTraceCallback | None = None,
     ) -> None:
@@ -276,14 +424,19 @@ class LLMBrain:
         )
         self._active_model = self.config.model
         self.max_tool_rounds = max_tool_rounds
-        self.timeout = timeout
-        self._client = http_client or httpx.Client(timeout=timeout)
+        effective_timeout = 60.0 if (self.config.provider == "ollama" and timeout == 20.0) else timeout
+        self.timeout = effective_timeout
+        self._client = http_client or httpx.Client(timeout=effective_timeout)
         self._owns_client = http_client is None
         self.on_tool_call = on_tool_call
 
         self.trip_id: str | None = None
         self.pending: dict[str, Any] | None = None
-        self.system_prompt = load_system_prompt(user_id=self.user, today=self.today)
+        self._server_direct_phrase: str | None = None
+        if self.config.provider in ("groq", "ollama"):
+            self.system_prompt = load_compact_system_prompt(user_id=self.user, today=self.today)
+        else:
+            self.system_prompt = load_system_prompt(user_id=self.user, today=self.today)
         self._tools: list[dict[str, Any]] | None = None
         # Conversation histories kept in provider-native shape for exact round-tripping.
         self._openai_messages: list[dict[str, Any]] = [
@@ -314,6 +467,7 @@ class LLMBrain:
             if name == "reset_demo_data":
                 self.trip_id = None
                 self.pending = None
+                self._server_direct_phrase = None
             elif name == "create_trip" and result.get("trip_id"):
                 self.trip_id = str(result["trip_id"])
             if name == "request_approval" and result.get("approval_token"):
@@ -323,8 +477,10 @@ class LLMBrain:
                     "token": result.get("approval_token"),
                     "phrase": result.get("phrase"),
                 }
+                self._server_direct_phrase = str(result.get("phrase") or "") or None
             elif name.startswith(("confirm_", "cancel_", "change_")) or name in ("book_activity", "execute_salvage_plan"):
                 self.pending = None
+                self._server_direct_phrase = None
             if self.on_tool_call:
                 self.on_tool_call(name, args, result, False)
             return result, False
@@ -347,10 +503,21 @@ class LLMBrain:
                 self.on_tool_call(name, args, error_payload, True)
             return error_payload, True
 
+    def _finalize_spoken_reply(self, raw_text: str) -> str:
+        """Enforce server-direct verbatim readback whenever an approval token is pending."""
+        reply = clean_for_speech(raw_text)
+        if self.pending and self._server_direct_phrase:
+            direct = clean_for_speech(self._server_direct_phrase)
+            if direct and direct not in reply:
+                return direct
+        return reply or "Done."
+
     def turn(self, utterance: str) -> str:
         text = utterance.strip()
         if not text:
             return "I'm listening."
+        # Enforce verbatim server-direct readback ONLY on turns that invoke request_approval.
+        self._server_direct_phrase = None
         if self.config.provider == "gemini":
             return self._turn_gemini(text)
         return self._turn_openai(text)
@@ -360,6 +527,20 @@ class LLMBrain:
     # ------------------------------------------------------------------ #
 
     def _openai_tools_payload(self) -> list[dict[str, Any]]:
+        if self.config.provider in ("groq", "ollama"):
+            allowed = _IN_TRIP_TOOLS if self.trip_id else _PRE_TRIP_TOOLS
+            return [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": spec["name"],
+                        "description": str(spec["description"]).split(".")[0][:55],
+                        "parameters": _minimize_json_schema(spec["inputSchema"]),
+                    },
+                }
+                for spec in self._discover_tools()
+                if spec["name"] in allowed
+            ]
         return [
             {
                 "type": "function",
@@ -371,6 +552,20 @@ class LLMBrain:
             }
             for spec in self._discover_tools()
         ]
+
+    def _trim_openai_history(self, *, max_chars: int = 12000) -> None:
+        """Keep system message + most recent complete exchanges within tight TPM budgets."""
+        while len(self._openai_messages) > 3 and sum(
+            len(json.dumps(m, default=str)) for m in self._openai_messages
+        ) > max_chars:
+            # Find the second user message index so we never leave orphan assistant/tool frames.
+            next_user = next(
+                (i for i in range(2, len(self._openai_messages)) if self._openai_messages[i].get("role") == "user"),
+                None,
+            )
+            if next_user is None:
+                break
+            del self._openai_messages[1:next_user]
 
     def _candidate_models(self) -> list[str]:
         models = [self._active_model]
@@ -414,6 +609,12 @@ class LLMBrain:
                     file=sys.stderr,
                     flush=True,
                 )
+                if response.status_code == 429 and self.config.provider == "groq" and "PYTEST_CURRENT_TEST" not in os.environ:
+                    try:
+                        delay = min(max(float(response.headers.get("retry-after") or 1.2), 0.3), 2.5)
+                    except ValueError:
+                        delay = 1.2
+                    time.sleep(delay)
                 continue
             if response.status_code < 400:
                 self._active_model = model
@@ -465,7 +666,6 @@ class LLMBrain:
     def _turn_openai(self, text: str) -> str:
         checkpoint = len(self._openai_messages)
         self._openai_messages.append({"role": "user", "content": text})
-        tools_payload = self._openai_tools_payload()
         headers = {
             "Authorization": f"Bearer {self.config.api_key}",
             "Content-Type": "application/json",
@@ -475,6 +675,10 @@ class LLMBrain:
             headers["X-Title"] = "Voice Trip Planner"
 
         for _ in range(self.max_tool_rounds):
+            tools_payload = self._openai_tools_payload()
+            if self.config.provider in ("groq", "ollama"):
+                self._trim_openai_history()
+                checkpoint = min(checkpoint, len(self._openai_messages))
             try:
                 response = self._post_openai_with_fallback(
                     headers, self._openai_messages, tools_payload
@@ -526,8 +730,7 @@ class LLMBrain:
             self._openai_messages.append(assistant_entry)
 
             if not normalized_calls:
-                reply = clean_for_speech(message.get("content") or "")
-                return reply or "Done."
+                return self._finalize_spoken_reply(message.get("content") or "")
 
             for call in normalized_calls:
                 call_id = str(call["id"])
@@ -555,11 +758,16 @@ class LLMBrain:
                         )
                         continue
                 result, _ = self._invoke_tool(name, args)
+                stored_result = (
+                    _compact_tool_result(name, result)
+                    if self.config.provider in ("groq", "ollama")
+                    else result
+                )
                 self._openai_messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": call_id,
-                        "content": json.dumps(result, default=str),
+                        "content": json.dumps(stored_result, default=str),
                     }
                 )
 
@@ -628,10 +836,8 @@ class LLMBrain:
 
             function_calls = [p["functionCall"] for p in parts if "functionCall" in p]
             if not function_calls:
-                spoken = clean_for_speech(
-                    " ".join(str(p.get("text", "")).strip() for p in parts if p.get("text"))
-                )
-                return spoken or "Done."
+                raw_reply = " ".join(str(p.get("text", "")).strip() for p in parts if p.get("text"))
+                return self._finalize_spoken_reply(raw_reply)
 
             response_parts: list[dict[str, Any]] = []
             for fc in function_calls:

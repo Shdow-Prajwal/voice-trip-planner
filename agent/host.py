@@ -20,7 +20,7 @@ from typing import Any
 from .api import HttpApi
 from .brain import Brain
 from .llm_brain import LLMBrain, LLMConfigError, load_dotenv
-from .voice import configure_console, listen, speak
+from .voice import _play_confirmation_chime, configure_console, listen, speak
 
 
 def _trace_tool(name: str, args: dict[str, Any], result: dict[str, Any], is_error: bool) -> None:
@@ -39,7 +39,11 @@ def run(
     llm_provider: str | None = None,
     llm_model: str | None = None,
     trace: bool = False,
+    voice_only: bool = False,
 ) -> Brain | LLMBrain:
+    if voice_only:
+        tts = True
+        mic = True
     use_llm = (
         os.environ.get("TRIP_LLM", "0") in ("1", "true", "True", "yes")
         if llm is None
@@ -56,7 +60,12 @@ def run(
         brain = Brain(api)
 
     def _say_and_log(speaker_text: str) -> None:
-        speak(speaker_text, tts=tts)
+        if tts and getattr(brain, "pending", None):
+            _play_confirmation_chime()
+        if voice_only:
+            speak(speaker_text, tts=tts, quiet_print=True)
+        else:
+            speak(speaker_text, tts=tts)
         if hasattr(api, "record_transcript"):
             api.record_transcript("Agent", speaker_text, getattr(brain, "trip_id", None))
 
@@ -66,7 +75,7 @@ def run(
                 line = line.strip()
                 if not line or line.startswith("#"):
                     continue
-                if echo:
+                if echo and not voice_only:
                     print(f"Traveler: {line}", flush=True)
                 if hasattr(api, "record_transcript"):
                     api.record_transcript("Traveler", line, getattr(brain, "trip_id", None))
@@ -74,9 +83,11 @@ def run(
                 _say_and_log(reply)
             return brain
 
+        if voice_only:
+            print("[Voice Trip Planner active — speak naturally; say 'quit' or press Ctrl+C to exit]", flush=True)
         _say_and_log("Tell me where you want to go, the dates, and your budget.")
         while True:
-            utterance = listen(mic=mic)
+            utterance = listen(mic=mic, quiet_print=True) if voice_only else listen(mic=mic)
             if utterance is None:
                 break
             if not utterance:
@@ -84,7 +95,7 @@ def run(
                 continue
             if hasattr(api, "record_transcript"):
                 api.record_transcript("Traveler", utterance, getattr(brain, "trip_id", None))
-            if utterance.lower() in ("quit", "exit", "bye"):
+            if utterance.lower().strip(" .,!?") in ("quit", "quite", "exit", "bye", "stop", "goodbye"):
                 _say_and_log("Goodbye.")
                 break
             _say_and_log(brain.turn(utterance))
@@ -102,12 +113,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--script", type=Path, help="File of traveler utterances, one per line")
     parser.add_argument("--tts", action="store_true", help="Speak replies if TTS is available")
     parser.add_argument("--mic", action="store_true", help="Listen on a microphone if available")
+    parser.add_argument("--voice", action="store_true", help="Hands-free voice mode (enables --tts --mic and hides terminal chat transcript)")
+    parser.add_argument("--fast-tts", action="store_true", help="Use instant offline Windows SAPI speech instead of cloud neural TTS")
     parser.add_argument("--quiet", action="store_true", help="Do not echo scripted lines")
     parser.add_argument("--llm", action="store_true", help="Use Gemini/OpenRouter LLM instead of rule brain")
     parser.add_argument("--llm-provider", choices=["auto", "gemini", "openrouter", "openai"], default="auto")
     parser.add_argument("--model", default=None, help="Override LLM model id")
     parser.add_argument("--trace", action="store_true", help="Print MCP tool calls to stderr")
     args = parser.parse_args(argv)
+
+    if args.fast_tts:
+        os.environ["TRIP_NEURAL_TTS"] = "0"
 
     configure_console()
     load_dotenv()
@@ -128,6 +144,7 @@ def main(argv: list[str] | None = None) -> int:
             llm_provider=args.llm_provider,
             llm_model=args.model,
             trace=args.trace,
+            voice_only=args.voice,
         )
     except LLMConfigError as exc:
         print(f"LLM configuration error: {exc}", file=sys.stderr)

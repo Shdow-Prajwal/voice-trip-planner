@@ -41,8 +41,9 @@ INSTRUCTIONS = (
     "preview_budget_impact to check fees/headroom, update_budget to raise/adjust limits, "
     "and ALWAYS call request_approval before confirm_*, cancel_*, change_*, or book_activity "
     "with the returned approval_token. Use verify_spoken_claim to verify spoken balance/quote "
-    "claims, and solve_disruption_salvage + execute_salvage_plan to recover disrupted trips "
-    "within budget. State prices cleanly in plain-speech rupees from tool results only; "
+    "claims, sync_mental_model to track diffs and comparison branches, and solve_disruption_salvage "
+    "+ execute_salvage_plan to recover disrupted trips within budget. State prices cleanly in plain-speech "
+    "rupees from tool results only; "
     "use reset_demo_data between demo runs if needed."
 )
 

@@ -16,6 +16,8 @@ from __future__ import annotations
 import asyncio
 import html as html_lib
 import json
+import os
+import threading
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
@@ -23,7 +25,7 @@ from typing import Any, AsyncIterator
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
-from . import __version__, bookings, certificate, config, db, ledger, mcp, tools, xray, xray_ui
+from . import __version__, bookings, certificate, config, db, ledger, mcp, tools, voice_ui, voice_web, xray, xray_ui
 from .errors import Unauthorized
 
 
@@ -31,6 +33,8 @@ from .errors import Unauthorized
 async def lifespan(app: FastAPI):
     config.ensure_dirs()
     db.init_db()
+    if "PYTEST_CURRENT_TEST" not in os.environ:
+        threading.Thread(target=voice_web.prewarm_greeting, daemon=True).start()
     yield
 
 
@@ -298,7 +302,8 @@ def index(request: Request) -> JSONResponse | HTMLResponse:
   <p>Zero traveler UI by design. Connect any Streamable HTTP MCP assistant (Claude, ChatGPT, MCP Inspector) directly to the endpoint below:</p>
   <div class="box">{base}/mcp</div>
   <div class="btns">
-    <a class="btn primary" href="/xray">Open Live Judge Audit X-Ray</a>
+    <a class="btn primary" href="/voice">Open Voice Orb (Gemini Live UI)</a>
+    <a class="btn sec" href="/xray">Open Live Judge Audit X-Ray</a>
     <a class="btn sec" href="/health">Health &amp; Ledger Check</a>
     <a class="btn sec" href="/tools">Inspect Tool Schemas</a>
   </div>
@@ -312,6 +317,7 @@ def index(request: Request) -> JSONResponse | HTMLResponse:
             "mcp_endpoint": "/mcp",
             "tools": "/tools",
             "health": "/health",
+            "voice_ui": "/voice",
             "xray_dashboard": "/xray",
             "public_mcp": config.PUBLIC_MCP,
             "auth_required": config.is_auth_required(),
@@ -396,3 +402,86 @@ async def xray_stream(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.get("/voice", response_model=None)
+def voice_page(request: Request) -> HTMLResponse | JSONResponse:
+    denial = _check_origin(request)
+    if denial:
+        return denial
+    return HTMLResponse(voice_ui.VOICE_HTML)
+
+
+@app.post("/voice/session", response_model=None)
+def voice_create_session(request: Request) -> JSONResponse:
+    denial = _check_origin(request)
+    if denial:
+        return denial
+    principal, denial = _principal_from(request)
+    if denial:
+        return denial
+    db.ensure_schema()
+    return JSONResponse(voice_web.create_session(principal=principal))
+
+
+@app.delete("/voice/session/{session_id}", response_model=None)
+def voice_delete_session(session_id: str, request: Request) -> JSONResponse:
+    denial = _check_origin(request)
+    if denial:
+        return denial
+    principal, denial = _principal_from(request)
+    if denial:
+        return denial
+    deleted = voice_web.delete_session(session_id, principal=principal)
+    if not deleted:
+        return JSONResponse({"error": "voice session not found"}, status_code=404)
+    return JSONResponse({"ok": True})
+
+
+@app.post("/voice/turn", response_model=None)
+async def voice_turn(request: Request) -> JSONResponse:
+    denial = _check_origin(request)
+    if denial:
+        return denial
+    principal, denial = _principal_from(request)
+    if denial:
+        return denial
+    body, err = await _read_json_object(request)
+    if err:
+        return err
+    assert body is not None
+    session_id = str(body.get("session_id") or "").strip()
+    if not session_id:
+        return JSONResponse({"error": "session_id is required"}, status_code=422)
+    audio_b64 = body.get("audio_b64")
+    text = body.get("text")
+    try:
+        out = await asyncio.to_thread(
+            voice_web.process_turn,
+            session_id,
+            audio_b64=str(audio_b64) if audio_b64 else None,
+            text=str(text) if text else None,
+            principal=principal,
+        )
+    except KeyError:
+        return JSONResponse({"error": "voice session not found"}, status_code=404)
+    return JSONResponse(out)
+
+
+@app.post("/voice/tts", response_model=None)
+async def voice_tts(request: Request) -> JSONResponse:
+    denial = _check_origin(request)
+    if denial:
+        return denial
+    _, denial = _principal_from(request)
+    if denial:
+        return denial
+    body, err = await _read_json_object(request)
+    if err:
+        return err
+    assert body is not None
+    text = str(body.get("text") or "").strip()
+    if not text:
+        return JSONResponse({"audio_b64": None, "fallback": "speech_synthesis"})
+    out = await asyncio.to_thread(voice_web.synthesize_tts_chunk, text)
+    return JSONResponse(out)

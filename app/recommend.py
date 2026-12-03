@@ -61,9 +61,64 @@ def _norm(value: int, lo: int, hi: int) -> float:
     return (value - lo) / (hi - lo)
 
 
+def _estimated_tts_seconds(item: dict[str, Any]) -> float:
+    kind = str(item.get("kind") or "flight")
+    if kind == "flight":
+        label = (
+            f"{item.get('airline', '')} {item.get('number', item.get('item_id', ''))} "
+            f"departing {str(item.get('depart_at', ''))[11:16]} at {item.get('price', '')} "
+            f"{item.get('duration_label', '')}"
+        )
+    elif kind == "hotel":
+        label = (
+            f"{item.get('name', item.get('item_id', ''))} {item.get('rating', 3)} star "
+            f"in {item.get('area', '')} at {item.get('price', '')} for {item.get('nights', 1)} nights"
+        )
+    else:
+        label = f"{item.get('name', item.get('item_id', ''))} at {item.get('price', '')}"
+    words = max(4, len(label.split()))
+    return round(words / (140.0 / 60.0), 2)
+
+
+def _closure_cost_paise(item: dict[str, Any]) -> int:
+    kind = str(item.get("kind") or "flight")
+    price = int(item.get("price_paise") or 0)
+    induced = 0
+    if kind == "flight":
+        depart_s = str(item.get("depart_at") or "")
+        arrive_s = str(item.get("arrive_at") or "")
+        try:
+            dep_h = datetime.fromisoformat(depart_s).hour if depart_s else None
+            arr_h = datetime.fromisoformat(arrive_s).hour if arrive_s else None
+        except ValueError:
+            dep_h, arr_h = None, None
+        if arr_h is not None and (arr_h >= 22 or arr_h < 5):
+            induced += 150_000
+        elif dep_h is not None and dep_h < 6:
+            induced += 150_000
+    return price + induced
+
+
+def _scarcity_lambda(item: dict[str, Any]) -> float:
+    rem = item.get("capacity_remaining")
+    if rem is None:
+        return 0.04
+    try:
+        rem_int = int(rem)
+    except (TypeError, ValueError):
+        return 0.04
+    if rem_int <= 1:
+        return 0.30
+    if rem_int == 2:
+        return 0.16
+    if rem_int <= 4:
+        return 0.08
+    return 0.02
+
+
 def rank_flights(items: list[dict[str, Any]], prefs: dict[str, Any] | None = None) -> dict[str, Any]:
     if not items:
-        return {"recommended": None, "ranked": [], "pareto_ids": [], "explanation": "No flights found."}
+        return {"recommended": None, "ranked": [], "pareto_ids": [], "hdss_schedule": [], "explanation": "No flights found."}
     pref = preference(prefs)
     prices = [i["price_paise"] for i in items]
     durations = [i["duration_minutes"] for i in items]
@@ -92,6 +147,36 @@ def rank_flights(items: list[dict[str, Any]], prefs: dict[str, Any] | None = Non
     scored.sort(key=lambda pair: (pair[0], pair[1]["depart_at"]))
     ranked = [item for _, item in scored]
 
+    # Smith-rule Hazard-Decay Spoken Sequencing (HDSS): schedule by R_dot / T_tts
+    utilities = [round(1.0 - s, 6) for s, _ in scored]
+    top_u = utilities[0] if utilities else 0.0
+    second_u = utilities[1] if len(utilities) > 1 else top_u
+    hdss_rows: list[dict[str, Any]] = []
+    for idx, (score_val, item) in enumerate(scored):
+        u_i = 1.0 - score_val
+        best_other = second_u if idx == 0 else top_u
+        gap = max(0.05, abs(u_i - best_other))
+        lam = _scarcity_lambda(item)
+        tts_sec = _estimated_tts_seconds(item)
+        regret_rate = round(lam * gap, 5)
+        hdss_priority = round(regret_rate / max(tts_sec, 0.5), 5)
+        true_cost = _closure_cost_paise(item)
+        hdss_rows.append(
+            {
+                "item_id": item["item_id"],
+                "capacity_remaining": item.get("capacity_remaining"),
+                "estimated_tts_seconds": tts_sec,
+                "scarcity_lambda": lam,
+                "regret_decay_rate": regret_rate,
+                "hdss_priority": hdss_priority,
+                "true_cost_paise": true_cost,
+                "true_cost": format_inr_short(true_cost),
+            }
+        )
+    hdss_schedule = sorted(hdss_rows, key=lambda r: r["hdss_priority"], reverse=True)
+    spoken_window = sum(r["estimated_tts_seconds"] for r in hdss_schedule[:3])
+    dynamic_ttl = max(60, min(300, int(round(spoken_window + 45))))
+
     explanation = _flight_explanation(ranked, pref)
     return {
         "preference_applied": pref,
@@ -99,6 +184,8 @@ def rank_flights(items: list[dict[str, Any]], prefs: dict[str, Any] | None = Non
         "ranked": ranked,
         "alternatives": ranked[1:4],
         "pareto_ids": [i["item_id"] for i in _pareto(items, [("price_paise", "min"), ("duration_minutes", "min")])],
+        "hdss_schedule": hdss_schedule,
+        "recommended_hold_ttl_seconds": dynamic_ttl,
         "explanation": explanation,
         "spoken": explanation,
     }
@@ -187,6 +274,9 @@ def rank_hotels(items: list[dict[str, Any]], prefs: dict[str, Any] | None = None
             parts.append(
                 f"{runner['name']} costs the same at {runner['price']}; {rate_cmp}."
             )
+    if len(ranked) > 2:
+        third = ranked[2]
+        parts.append(f"Option 3 is {third['name']}, {third['rating']}-star at {third['price']}.")
     if best.get("cancellation_fee_paise"):
         parts.append(
             f"Note the cancellation fee on hotels is {format_inr_short(best['cancellation_fee_paise'])}."

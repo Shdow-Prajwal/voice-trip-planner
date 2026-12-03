@@ -19,12 +19,12 @@ On Linux/macOS use `.venv/bin/python`. The app is headless: there is no UI, and
 | Path | Method | Auth | Purpose |
 |---|---|---|---|
 | `/` | GET | none | Judge Welcome Portal HTML (in browser) or JSON index pointing to `/mcp` |
-| `/health` | GET | none | Liveness plus ledger check, tool count (`29`), protocol versions |
-| `/tools` | GET | bearer (or none if `TRIP_PUBLIC_MCP=1`) | Flat list of the 29 tools |
-| `/mcp` | GET, POST, DELETE | bearer (or none if `TRIP_PUBLIC_MCP=1`) | Streamable HTTP / JSON-RPC 2.0: `initialize`, `server/discover`, `ping`, `prompts/*`, `resources/*`, `tools/list`, `tools/call`, batches, `GET` stream/info, `DELETE` session |
+| `/health` | GET | none | Liveness plus ledger check, tool count (`33`), protocol versions |
+| `/tools` | GET | bearer (or none if `TRIP_PUBLIC_MCP=1`) | Flat list of the 33 tools |
+| `/mcp` | GET, POST, DELETE | bearer (or none if `TRIP_PUBLIC_MCP=1`) | Streamable HTTP / JSON-RPC 2.0: `initialize`, `server/discover` (`2026-07-28`), `ping`, `prompts/*`, `resources/*`, `tools/list`, `tools/call`, batches, `GET` stream/info, `DELETE` session, PNA `OPTIONS` |
 | `/certificate/verify` | POST | none | Verify a signed certificate without speaking |
 | `/money/{trip_id}` | GET | bearer | Money summary for one trip (owner only) |
-| `/xray` | GET | none (Origin-checked) | Read-only Judge Audit X-Ray HTML dashboard |
+| `/xray` | GET | none (Origin-checked) | Read-only Judge Audit X-Ray HTML dashboard (`VoiceSeal`, `TrapRadar`, `EchoSeal` tags) |
 | `/xray/state` | GET | none (Origin-checked) | JSON audit snapshot for `/xray` |
 | `/xray/stream` | GET | none (Origin-checked) | SSE live updates for `/xray` |
 | `/xray/transcript` | POST | bearer | Append a live voice turn (`Traveler`/`Agent`) to `/xray` |
@@ -57,6 +57,7 @@ All are read once at import time by `app/config.py`.
 | `APPROVAL_TTL_SECONDS` | `180` | How long a spoken "yes" stays usable. |
 | `IDEMPOTENCY_RETENTION_HOURS` | `24` | How long stored idempotency responses are kept for replay. |
 | `SETTLE_REFUNDS_IMMEDIATELY` | `1` | `0` keeps refunds in `refunds_pending` until `settle_refund` is called. |
+| `TRIP_ECHO_SEAL` | `0` | `1` enables mandatory `EchoSeal` spoken readback verification (`spoken_echo`) across all approval-gated actions. Trips can also opt in via `preferences.echo_seal=true` or `request_approval(..., require_echo=true)`. |
 | `CAPACITY_FLIGHT` / `CAPACITY_HOTEL` / `CAPACITY_ACTIVITY` | `6` / `3` / `4` | Simulated units per item per service date. Capacity is global across trips. |
 
 Files written at runtime:
@@ -174,13 +175,13 @@ returns `{"valid": false}`.
 
 For public MCP judge testing without local tunnels or tokens, deploy with `TRIP_PUBLIC_MCP=1`:
 
-- **Auth-free & browser-safe**: `TRIP_PUBLIC_MCP=1` disables bearer auth (`401`), enables permissive CORS (`Access-Control-Allow-Origin: *`, `OPTIONS` preflight, `Mcp-Session-Id` exposed), supports `GET /mcp` and `DELETE /mcp` alongside `POST /mcp`, enables stateless `search_*` calls without `trip_id`, defaults omitted `create_trip` `end_date`/`budget_rupees`, exposes `reset_demo_data`, and raises default daily capacity to `50`.
+- **Auth-free & browser-safe**: `TRIP_PUBLIC_MCP=1` disables bearer auth (`401`), enables permissive CORS (`Access-Control-Allow-Origin: *`, `OPTIONS` preflight with `Access-Control-Allow-Private-Network: true`, `Mcp-Session-Id` exposed), supports `GET /mcp` and `DELETE /mcp` alongside `POST /mcp` (including `2026-07-28` `server/discover` wire metadata), enables stateless `search_*` calls without `trip_id`, defaults omitted `create_trip` `end_date`/`budget_rupees`, exposes `reset_demo_data`, and raises default daily capacity to `50`.
 - **Render Blueprint (`render.yaml`)**: Python web service (`plan: free`), runs `uvicorn app.main:app --host 0.0.0.0 --port $PORT`, health-checks `/health`, sets `TRIP_PUBLIC_MCP=1`, and stores SQLite/keys under `/tmp/voice-trip-data` and `/tmp/voice-trip-keys`.
 - **Docker (`Dockerfile`)**: Builds on `python:3.11-slim`, sets `TRIP_PUBLIC_MCP=1`, exposes port `8000`, and starts `uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}`.
-- **Procfile (`Procfile`)**: `web: uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}` for Heroku/Railway/Railpack runtimes (remember to set `TRIP_PUBLIC_MCP=1` in the service environment).
+- **Procfile (`Procfile`)**: `web: TRIP_PUBLIC_MCP=${TRIP_PUBLIC_MCP:-1} uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}` for Heroku/Railway/Railpack runtimes.
 
 ### Verifying a public deployment
 
-1. Open `https://<your-host>/health` and confirm `"public_mcp": true`, `"auth_required": false`, and `"ledger_ok": true`.
+1. Open `https://<your-host>/health` and confirm `"public_mcp": true`, `"auth_required": false`, `"tools": 33`, and `"ledger_ok": true`.
 2. Connect with MCP Inspector (`npx @modelcontextprotocol/inspector`) using Streamable HTTP URL `https://<your-host>/mcp` and no Authorization headers.
-3. Confirm `tools/list` returns all 29 tools, run a stateless `recommend_trip_packages` or `create_trip`, open `/xray` to watch the Live MCP Wire Feed, and invoke `reset_demo_data` between tests.
+3. Confirm `tools/list` returns all 33 tools (including `verify_spoken_claim`, `sync_mental_model`, `solve_disruption_salvage`, `execute_salvage_plan`), run a stateless `recommend_trip_packages` or `create_trip`, open `/xray` to watch `VoiceSeal`, `GlassEar TrapRadar`, and the Live MCP Wire Feed, and invoke `reset_demo_data` between tests.

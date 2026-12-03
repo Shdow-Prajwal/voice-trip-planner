@@ -14,7 +14,7 @@ import json
 import os
 import re
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 from typing import Any
 
@@ -96,6 +96,136 @@ _STOPWORDS = {"hotel", "the", "and", "for", "with", "inn", "resort", "grand", "p
 
 def echo_seal_env_enabled() -> bool:
     return os.environ.get("TRIP_ECHO_SEAL", "").strip().lower() in ("1", "true", "yes")
+
+
+def procl_lock_env_enabled() -> bool:
+    return os.environ.get("TRIP_PROCL_LOCK", "").strip().lower() in ("1", "true", "yes")
+
+
+# Orthogonal semantic cues maximally distant from acoustic twins across the catalog.
+CITY_ORTHOGONAL_CUES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "DEL": ("National Capital", ("national capital", "capital", "delhi")),
+    "BOM": ("Financial Hub", ("financial hub", "maharashtra", "arabian", "mumbai")),
+    "GOI": ("West Coast", ("west coast", "konkan", "beach", "coast")),
+    "GAU": ("Assam Northeast", ("assam", "northeast", "brahmaputra")),
+    "PNQ": ("Deccan Plateau", ("deccan", "deccan plateau", "maharashtra")),
+    "PAT": ("Bihar Plains", ("bihar", "ganga", "magadh")),
+    "BLR": ("Garden Silicon City", ("karnataka", "garden city", "silicon", "bengaluru")),
+    "COK": ("Kerala Coast", ("kerala", "backwaters", "malabar")),
+    "CCU": ("West Bengal", ("west bengal", "bengal", "howrah")),
+    "MAA": ("Coromandel Coast", ("coromandel", "tamil nadu", "chennai")),
+    "HYD": ("Telangana", ("telangana", "charminar", "deccan")),
+    "JAI": ("Pink City", ("pink city", "amber fort", "jaipur")),
+    "JDH": ("Blue City", ("blue city", "mehrangarh", "marwar")),
+    "JSA": ("Thar Desert", ("thar", "golden fort", "desert")),
+    "UDR": ("City of Lakes", ("lakes", "mewar", "pichola")),
+    "IXL": ("Ladakh", ("ladakh", "pangong", "himalaya")),
+    "IXB": ("Bengal Hills", ("bengal hills", "darjeeling", "tea")),
+    "IXC": ("Shivalik Foothills", ("punjab", "haryana", "shivalik")),
+    "IXM": ("Temple City", ("temple city", "meenakshi", "pandya")),
+    "IXJ": ("Jammu Foothills", ("jammu", "tawi", "kashmir")),
+    "IXZ": ("Andaman Islands", ("andaman", "islands", "bay of bengal")),
+    "MLE": ("Atoll Islands", ("atoll", "maldives", "lagoon")),
+    "KUU": ("Himachal Valley", ("himachal", "beas", "kullu")),
+    "SXR": ("Dal Lake", ("dal lake", "kashmir valley", "srinagar")),
+    "VNS": ("Kashi Ghats", ("kashi", "ghats", "varanasi")),
+    "ATQ": ("Golden Temple", ("golden temple", "punjab", "amritsar")),
+    "TRV": ("Kovalam Coast", ("kovalam", "travancore", "kerala")),
+    "AMD": ("Sabarmati", ("sabarmati", "gujarat")),
+    "DXB": ("Persian Gulf", ("persian gulf", "emirates")),
+    "SIN": ("Malacca Strait", ("strait", "lion city")),
+    "LHR": ("Thames Valley", ("thames", "britain", "uk")),
+    "CDG": ("Seine River", ("seine", "france")),
+    "JFK": ("Hudson Atlantic", ("hudson", "manhattan", "usa")),
+    "HND": ("Tokyo Bay", ("tokyo bay", "honshu", "japan")),
+}
+
+
+def orthogonal_city_cue(code: str) -> tuple[str, tuple[str, ...]]:
+    upper = str(code or "").strip().upper()
+    if upper in CITY_ORTHOGONAL_CUES:
+        return CITY_ORTHOGONAL_CUES[upper]
+    city = inventory.CODE_TO_CITY.get(upper, upper)
+    return (city, (city.lower(), upper.lower()))
+
+
+def compute_procl_challenge(
+    *,
+    amount_paise: int,
+    dest_code: str,
+    origin_code: str | None = None,
+    stamp: str | None = None,
+    flight_code: str | None = None,
+    penalty_paise: int = 0,
+    rebooking_loss_paise: int = 0,
+) -> dict[str, Any]:
+    """Compute Acoustic Confusion Hazard H(f) and project risky fields onto orthogonal semantic cues."""
+    twins = twin_paise_variants(amount_paise)
+    loss_paise = max(int(rebooking_loss_paise or 0), int(penalty_paise or 0), int(amount_paise // 5))
+    loss_factor = min(1.0, max(0.55, loss_paise / 400_000.0))
+
+    field_hazards: dict[str, float] = {}
+    cue_groups: list[tuple[float, str, tuple[str, ...]]] = []
+
+    # 1. City / destination homophone hazard.
+    upper_dest = str(dest_code or "").strip().upper()
+    dest_sim = 0.85 if upper_dest in CITY_PHONETIC else 0.25
+    dest_hazard = round(dest_sim * loss_factor, 3)
+    field_hazards["destination"] = dest_hazard
+    if dest_hazard >= 0.45:
+        label, syns = orthogonal_city_cue(upper_dest)
+        cue_groups.append((dest_hazard, label, syns))
+
+    # 2. Price magnitude twin hazard (13..19k <-> 30..90k or 1300..1900).
+    amt_sim = 0.90 if twins else 0.20
+    amt_hazard = round(amt_sim * loss_factor, 3)
+    field_hazards["amount"] = amt_hazard
+
+    # 3. Flight code 6E ("sixty") hazard.
+    if flight_code and str(flight_code).strip().upper().startswith("6E"):
+        f_hazard = round(0.80 * loss_factor, 3)
+        field_hazards["flight_code"] = f_hazard
+        if f_hazard >= 0.45:
+            cue_groups.append((f_hazard, "IndiGo", ("indigo", f"6e{str(flight_code).strip()[2:]}".lower())))
+
+    # 4. Date & time-of-day AM/PM / teen-day hazard -> weekday or period orthogonal cue.
+    if stamp:
+        try:
+            dt = datetime.fromisoformat(str(stamp))
+            weekday_lbl = dt.strftime("%A")
+            period_lbl = "morning" if dt.hour < 12 else ("afternoon" if dt.hour < 17 else "evening")
+            time_sim = 0.72 if (5 <= dt.hour <= 11 or 17 <= dt.hour <= 23) else 0.35
+            date_sim = 0.75 if (13 <= dt.day <= 19) else 0.40
+            field_hazards["time"] = round(time_sim * loss_factor, 3)
+            field_hazards["date"] = round(date_sim * loss_factor, 3)
+            if field_hazards["date"] >= 0.45:
+                cue_groups.append((field_hazards["date"], weekday_lbl, (weekday_lbl.lower(), weekday_lbl[:3].lower())))
+            elif field_hazards["time"] >= 0.45:
+                cue_groups.append((field_hazards["time"], period_lbl, (period_lbl, "am" if dt.hour < 12 else "pm")))
+        except ValueError:
+            pass
+
+    cue_groups.sort(key=lambda g: g[0], reverse=True)
+    selected = cue_groups[:2]
+    if not selected:
+        # Fallback orthogonal attribute ensures at least 1 semantic cue is always available.
+        label, syns = orthogonal_city_cue(upper_dest)
+        selected = [(dest_hazard, label, syns)]
+
+    challenge_words = " ".join(label for _, label, _ in selected)
+    required_cue_groups = [list(syns) for _, _, syns in selected]
+    risky_fields = [k for k, v in field_hazards.items() if v >= 0.45]
+    max_hazard = round(max(field_hazards.values(), default=0.0), 3)
+
+    return {
+        "hazard_score": max_hazard,
+        "risky_fields": risky_fields,
+        "field_hazards": field_hazards,
+        "loss_basis_paise": loss_paise,
+        "challenge_words": challenge_words,
+        "required_cue_groups": required_cue_groups,
+        "prompt": f"Say '{challenge_words}' to lock.",
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -671,6 +801,7 @@ def build_echo_spec(
     disambiguations: list[str],
     prompt: str,
     example_reply: str,
+    procl_lock: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     accepted = accepted_amounts_paise or [amount_paise]
     twins: list[int] = []
@@ -688,7 +819,20 @@ def build_echo_spec(
         "disambiguations": disambiguations,
         "prompt": prompt,
         "example_reply": example_reply,
+        "procl_lock": procl_lock or {},
     }
+
+
+def _matches_procl_cues(padded_norm_echo: str, procl_lock: dict[str, Any] | None) -> bool:
+    if not procl_lock:
+        return False
+    groups = procl_lock.get("required_cue_groups") or []
+    if not groups:
+        return False
+    for group in groups:
+        if not any(re.search(rf"\b{re.escape(str(tok).lower())}\b", padded_norm_echo) for tok in group if tok):
+            return False
+    return True
 
 
 def verify_spoken_echo(
@@ -697,9 +841,11 @@ def verify_spoken_echo(
     echo_spec: dict[str, Any],
     action: str,
     requires_echo: bool,
+    requires_procl: bool = False,
 ) -> None:
-    """Validate traveler readback against DB truth, rejecting twin collisions & parroted prompts."""
+    """Validate traveler readback or PROCL orthogonal lock against DB truth."""
     raw = (spoken_echo or "").strip()
+    procl_lock = echo_spec.get("procl_lock") or {}
     if not raw:
         if requires_echo:
             raise NotApproved(
@@ -707,10 +853,20 @@ def verify_spoken_echo(
                 hint="ask the traveler to confirm the price and city/item in spoken_echo",
                 code="EchoRequired",
                 requires_echo=True,
+                requires_procl=requires_procl,
                 echo_challenge={
                     "prompt": echo_spec.get("prompt"),
                     "example_reply": echo_spec.get("example_reply"),
                 },
+                procl_challenge=procl_lock if procl_lock else None,
+            )
+        if requires_procl:
+            raise NotApproved(
+                f"PROCL active: {procl_lock.get('prompt') or 'speak the orthogonal lock words'} before {action}",
+                hint="ask the traveler to speak the 1-2 word orthogonal confirmation cue in spoken_echo",
+                code="ProclRequired",
+                requires_procl=True,
+                procl_challenge=procl_lock,
             )
         return
 
@@ -755,26 +911,8 @@ def verify_spoken_echo(
             heard_paise=twin_hit,
             expected_paise=expected,
         )
-    if not any(p in accepted for p in parsed):
-        if parsed:
-            raise NotApproved(
-                f"Hold on: you said {phonetic_amount(parsed[0])}, but this booking is "
-                f"{phonetic_amount(expected)}. Nothing moved.",
-                hint="ask the traveler to repeat the exact price",
-                code="AcousticMismatch",
-                requires_echo=True,
-                heard_paise=parsed[0],
-                expected_paise=expected,
-            )
-        raise NotApproved(
-            f"I did not hear the amount ({phonetic_amount(expected)}) in your confirmation. Nothing moved.",
-            hint="include the rupee amount and city/item in spoken_echo",
-            code="AcousticMismatch",
-            requires_echo=True,
-            expected_paise=expected,
-        )
 
-    # 3. Forbidden near-homophone city check first (e.g. Guwahati when Goa expected).
+    # 3. Forbidden near-homophone city check (e.g. Guwahati when Goa expected).
     padded = f" {norm_echo} "
     for bad_tok in echo_spec.get("forbidden_near_tokens") or []:
         if re.search(rf"\b{re.escape(bad_tok)}\b", padded):
@@ -786,6 +924,41 @@ def verify_spoken_echo(
                 requires_echo=True,
                 heard_entity=bad_tok,
             )
+
+    # Reject wrong numbers even if PROCL cues are also present.
+    wrong_parsed = [p for p in parsed if p not in accepted]
+    if wrong_parsed:
+        raise NotApproved(
+            f"Hold on: you said {phonetic_amount(wrong_parsed[0])}, but this booking is "
+            f"{phonetic_amount(expected)}. Nothing moved.",
+            hint="ask the traveler to repeat the exact price",
+            code="AcousticMismatch",
+            requires_echo=True,
+            heard_paise=wrong_parsed[0],
+            expected_paise=expected,
+        )
+
+    # Allow 2-word PROCL orthogonal semantic lock when no wrong numbers/homophones exist.
+    if _matches_procl_cues(padded, procl_lock):
+        return
+
+    if not any(p in accepted for p in parsed):
+        if requires_procl and not requires_echo:
+            expected_cues = procl_lock.get("challenge_words") or "the orthogonal region cue"
+            raise NotApproved(
+                f"PROCL lock did not match '{expected_cues}'. Nothing moved.",
+                hint=f"ask the traveler to say '{expected_cues}'",
+                code="AcousticMismatch",
+                requires_procl=True,
+                procl_challenge=procl_lock,
+            )
+        raise NotApproved(
+            f"I did not hear the amount ({phonetic_amount(expected)}) in your confirmation. Nothing moved.",
+            hint="include the rupee amount and city/item in spoken_echo",
+            code="AcousticMismatch",
+            requires_echo=True,
+            expected_paise=expected,
+        )
 
     # 4. Expected entity / destination token check.
     expected_tokens = echo_spec.get("expected_entity_tokens") or []
@@ -899,4 +1072,297 @@ def verify_spoken_claim(
         "trap_flags": traps,
         "money": money,
         "spoken": format_risk_first(traps, body),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Causal Closure & Single-Counterfactual Stress Replay
+# --------------------------------------------------------------------------- #
+
+def causal_closure_cost(item: dict[str, Any]) -> dict[str, Any]:
+    """Compute true closed cost = fare + induced ancillary/transfer/fee exposure."""
+    kind = str(item.get("kind") or "")
+    price_paise = int(item.get("price_paise") or 0)
+    induced = 0
+    reasons: list[str] = []
+
+    if kind == "flight":
+        depart_s = str(item.get("depart_at") or "")
+        arrive_s = str(item.get("arrive_at") or "")
+        try:
+            dep_h = datetime.fromisoformat(depart_s).hour if depart_s else None
+            arr_h = datetime.fromisoformat(arrive_s).hour if arrive_s else None
+        except ValueError:
+            dep_h, arr_h = None, None
+        if arr_h is not None and (arr_h >= 22 or arr_h < 5):
+            induced += 150_000
+            reasons.append("late-night airport transfer (~₹1,500)")
+        elif dep_h is not None and dep_h < 6:
+            induced += 150_000
+            reasons.append("pre-dawn airport cab (~₹1,500)")
+    elif kind == "hotel":
+        fee = int(item.get("cancellation_fee_paise") or 0)
+        if fee == 0:
+            fee = _penalty_paise("hotel", price_paise)
+        if fee > 0:
+            reasons.append(f"non-refundable {format_inr_short(fee)} fee on change/cancel")
+
+    true_cost = price_paise + induced
+    return {
+        "fare_paise": price_paise,
+        "induced_cost_paise": induced,
+        "true_cost_paise": true_cost,
+        "true_cost": format_inr_short(true_cost),
+        "closure_notes": reasons,
+    }
+
+
+def stress_replay_itinerary(
+    conn: sqlite3.Connection,
+    trip_id: str,
+    *,
+    candidate: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run 3 deterministic counterfactual perturbations (+2h delay, +1d shift, -24h cancel)
+    and surface the single worst-case rupee exposure (cliff-first).
+    """
+    trip = trips.get_trip(conn, trip_id)
+    rows = conn.execute(
+        "SELECT * FROM bookings WHERE trip_id = ? AND status IN ('held','confirmed') ORDER BY created_at",
+        (trip_id,),
+    ).fetchall()
+    active = [dict(r) for r in rows if _effective_status(r) in ("held", "confirmed")]
+
+    cand_kind = str((candidate or {}).get("kind") or "")
+    flights = [b for b in active if b["kind"] == "flight"]
+    hotels = [b for b in active if b["kind"] == "hotel"]
+    activities = [b for b in active if b["kind"] == "activity"]
+
+    # Overlay candidate if dry-running a flight/hotel/activity.
+    cand_arrive = (candidate or {}).get("arrive_at")
+    cand_depart = (candidate or {}).get("depart_at")
+    cand_price = int((candidate or {}).get("price_paise") or 0)
+    cand_title = str((candidate or {}).get("name") or (candidate or {}).get("item_id") or cand_kind)
+
+    closure = causal_closure_cost(candidate) if candidate else {"induced_cost_paise": 0, "true_cost_paise": 0, "closure_notes": []}
+
+    # 1. Counterfactual +2h delay on flight leg
+    delay_loss = 0
+    delay_detail = "no collision under a 2h flight delay"
+    flight_arrive_str = cand_arrive if cand_kind == "flight" else (
+        json.loads(flights[0]["details"] or "{}").get("arrive_at") if flights else None
+    )
+    if flight_arrive_str:
+        try:
+            delayed_arr = datetime.fromisoformat(str(flight_arrive_str)) + timedelta(hours=2)
+            delayed_iso = delayed_arr.isoformat(timespec="seconds")
+            hit_items: list[str] = []
+            for act in activities:
+                act_s = act.get("start_at")
+                if act_s and act_s[:10] == str(flight_arrive_str)[:10] and delayed_iso > str(act_s):
+                    delay_loss += int(act["price_paise"])
+                    hit_items.append(str(act["title"]))
+            for ht in hotels:
+                if ht.get("end_at") and delayed_iso > str(ht["end_at"]):
+                    delay_loss += _penalty_paise("hotel", int(ht["price_paise"]))
+                    hit_items.append(str(ht["title"]))
+            if hit_items:
+                delay_detail = (
+                    f"+2h flight delay collides with {', '.join(hit_items)}, risking {format_inr_short(delay_loss)}"
+                )
+        except ValueError:
+            pass
+
+    # 2. Counterfactual +1d shift
+    shift_loss = 0
+    shift_detail = "fits inside trip dates if shifted by 1 day"
+    ref_stamp = cand_depart or (candidate or {}).get("start_at") or (flights[0]["start_at"] if flights else None)
+    if ref_stamp and trip.get("end_date"):
+        try:
+            shifted_day = (datetime.fromisoformat(str(ref_stamp)) + timedelta(days=1)).date()
+            trip_end_d = datetime.fromisoformat(str(trip["end_date"])).date()
+            if shifted_day > trip_end_d:
+                shift_loss = int(hotels[0]["price_paise"] // max(int(trip["nights"]), 1)) if hotels else 250_000
+                shift_detail = f"+1d shift overshoots checkout ({trip_end_d}), risking extra stay ~{format_inr_short(shift_loss)}"
+        except ValueError:
+            pass
+
+    # 3. Counterfactual -24h cancel
+    cancel_loss = 0
+    cancel_parts: list[str] = []
+    if cand_kind == "hotel":
+        fee = _penalty_paise("hotel", cand_price)
+        if fee > 0:
+            cancel_loss += fee
+            cancel_parts.append(f"{cand_title} carries {format_inr_short(fee)} fee")
+    for ht in hotels:
+        if cand_kind == "hotel":
+            continue
+        fee = _penalty_paise("hotel", int(ht["price_paise"]))
+        if fee > 0:
+            cancel_loss += fee
+            cancel_parts.append(f"{ht['title']} carries {format_inr_short(fee)} fee")
+    cancel_detail = (
+        "; ".join(cancel_parts)
+        if cancel_parts
+        else "free cancellation across active refundable items"
+    )
+
+    scenarios = [
+        {"scenario": "+2h_delay", "loss_paise": delay_loss, "summary": delay_detail},
+        {"scenario": "+1d_shift", "loss_paise": shift_loss, "summary": shift_detail},
+        {"scenario": "-24h_cancel", "loss_paise": cancel_loss, "summary": cancel_detail},
+    ]
+    worst = max(scenarios, key=lambda s: int(s["loss_paise"]))
+    worst_loss = max(int(worst["loss_paise"]), int(closure.get("induced_cost_paise") or 0))
+    cliff_first = worst_loss > 0
+    if int(worst["loss_paise"]) > 0:
+        stress_summary = f"Worst-case counterfactual risk ({format_inr_short(int(worst['loss_paise']))}): {worst['summary']}."
+    elif closure.get("induced_cost_paise"):
+        stress_summary = f"Closure risk ({format_inr_short(int(closure['induced_cost_paise']))}): {', '.join(closure['closure_notes'])}."
+    else:
+        stress_summary = "Stress check passed: +2h delay, +1d shift, and -24h cancel incur ₹0 added loss."
+
+    return {
+        "trip_id": trip_id,
+        "true_cost_paise": closure.get("true_cost_paise", 0),
+        "induced_cost_paise": closure.get("induced_cost_paise", 0),
+        "worst_case_loss_paise": worst_loss,
+        "worst_case_loss": format_inr_short(worst_loss),
+        "cliff_first": cliff_first,
+        "cliff_reason": worst["summary"] if int(worst["loss_paise"]) > 0 else (
+            closure["closure_notes"][0] if closure.get("closure_notes") else None
+        ),
+        "stress_summary": stress_summary,
+        "scenarios": scenarios,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Mental-Model Diff Synchronization (MMDS)
+# --------------------------------------------------------------------------- #
+
+def _trip_mental_snapshot(conn: sqlite3.Connection, trip_id: str) -> dict[str, Any]:
+    trip = trips.get_trip(conn, trip_id)
+    money = trip["money"]
+    seal, eq, _ = trip_voice_seal(conn, trip_id)
+    rows = conn.execute(
+        "SELECT id, kind, title, status, price_paise, hold_expires_at FROM bookings "
+        "WHERE trip_id = ? AND status IN ('held','confirmed') ORDER BY created_at",
+        (trip_id,),
+    ).fetchall()
+    active = {
+        r["id"]: f"{r['kind']}:{r['title']} ({_effective_status(r)}, {format_inr_short(int(r['price_paise']))})"
+        for r in rows
+        if _effective_status(r) in ("held", "confirmed")
+    }
+    return {
+        "trip_id": trip_id,
+        "destination": trip["destination"],
+        "initial_budget_paise": int(money["initial_budget_paise"]),
+        "spent_paise": int(money["spent_paise"]),
+        "available_paise": int(money["available_paise"]),
+        "held_paise": int(money["held_paise"]),
+        "committed_paise": int(money["committed_paise"]),
+        "penalties_paise": int(money["penalties_paise"]),
+        "refunds_pending_paise": int(money["refunds_pending_paise"]),
+        "active": active,
+        "voice_seal": seal,
+        "spoken_equation": eq,
+    }
+
+
+def _conservation_beat(snap: dict[str, Any]) -> str:
+    spent_str = format_inr_short(int(snap["spent_paise"]))
+    avail_str = format_inr_short(int(snap["available_paise"]))
+    fees = int(snap["penalties_paise"])
+    pending = int(snap["refunds_pending_paise"])
+    extra = []
+    if fees > 0:
+        extra.append(f"incl. {format_inr_short(fees)} fees")
+    if pending > 0:
+        extra.append(f"{format_inr_short(pending)} pending clearing")
+    note = f" ({', '.join(extra)})" if extra else ""
+    return f"Spent {spent_str}{note}; {avail_str} spendable left."
+
+
+def sync_mental_model(
+    conn: sqlite3.Connection,
+    trip_id: str,
+    *,
+    acknowledge: bool = True,
+    save_branch: str | None = None,
+    switch_branch: str | None = None,
+) -> dict[str, Any]:
+    """Compute minimal causal diff between last-heard snapshot M_t and live SQLite state."""
+    current = _trip_mental_snapshot(conn, trip_id)
+    row = conn.execute("SELECT * FROM mental_models WHERE trip_id = ?", (trip_id,)).fetchone()
+    prev = json.loads(row["snapshot_json"]) if row and row["snapshot_json"] else None
+    branches: dict[str, Any] = json.loads(row["branches_json"]) if row and row["branches_json"] else {}
+    version = int(row["version"]) if row else 0
+
+    delta: list[str] = []
+    if switch_branch and switch_branch.strip() in branches:
+        compare_base = branches[switch_branch.strip()]
+        delta.append(f"Comparing live trip against branch {switch_branch.strip()}")
+    else:
+        compare_base = prev
+
+    if compare_base is None:
+        delta.append("Baseline mental model synced")
+    else:
+        if current["available_paise"] != compare_base["available_paise"]:
+            d = current["available_paise"] - compare_base["available_paise"]
+            sign = "+" if d > 0 else "-"
+            delta.append(f"spendable {sign}{format_inr_short(abs(d))} -> {format_inr_short(current['available_paise'])}")
+        if current["penalties_paise"] != compare_base["penalties_paise"]:
+            d = current["penalties_paise"] - compare_base["penalties_paise"]
+            delta.append(f"fees +{format_inr_short(d)}")
+        if current["refunds_pending_paise"] != compare_base["refunds_pending_paise"]:
+            delta.append(f"pending refunds {format_inr_short(current['refunds_pending_paise'])}")
+        prev_active = compare_base.get("active") or {}
+        cur_active = current["active"]
+        for bid, desc in cur_active.items():
+            if bid not in prev_active:
+                delta.append(f"added {desc}")
+            elif prev_active[bid] != desc:
+                delta.append(f"updated {desc}")
+        for bid, desc in prev_active.items():
+            if bid not in cur_active:
+                delta.append(f"removed {desc}")
+        if not delta:
+            delta.append("no financial or booking changes since last update")
+
+    if save_branch and save_branch.strip():
+        bname = save_branch.strip()[:24]
+        branches[bname] = current
+        if len(branches) > 5:
+            oldest = next(iter(branches))
+            if oldest != bname:
+                branches.pop(oldest, None)
+        delta.append(f"saved branch {bname}")
+
+    if acknowledge or save_branch:
+        version += 1
+        now = db.utcnow()
+        conn.execute(
+            "INSERT INTO mental_models(trip_id, version, snapshot_json, branches_json, updated_at) "
+            "VALUES(?,?,?,?,?) "
+            "ON CONFLICT(trip_id) DO UPDATE SET version=excluded.version, snapshot_json=excluded.snapshot_json, "
+            "branches_json=excluded.branches_json, updated_at=excluded.updated_at",
+            (trip_id, version, json.dumps(current), json.dumps(branches), now),
+        )
+
+    beat = _conservation_beat(current)
+    diff_line = "; ".join(delta)
+    seal = current["voice_seal"]
+    return {
+        "trip_id": trip_id,
+        "version": version,
+        "delta_from_heard": delta,
+        "conservation_beat": beat,
+        "voice_seal": seal,
+        "branches": sorted(branches.keys()),
+        "snapshot": current,
+        "spoken": f"Diff: {diff_line}. {beat} Seal {seal}.",
     }

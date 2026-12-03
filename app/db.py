@@ -172,6 +172,14 @@ CREATE TABLE IF NOT EXISTS capacity_reservations (
     created_at      TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS mental_models (
+    trip_id         TEXT PRIMARY KEY,
+    version         INTEGER NOT NULL DEFAULT 1,
+    snapshot_json   TEXT NOT NULL DEFAULT '{}',
+    branches_json   TEXT NOT NULL DEFAULT '{}',
+    updated_at      TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_bookings_trip ON bookings(trip_id, kind, status);
 CREATE INDEX IF NOT EXISTS idx_postings_entry ON postings(entry_id);
 CREATE INDEX IF NOT EXISTS idx_postings_trip ON postings(trip_id);

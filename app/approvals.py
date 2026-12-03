@@ -181,6 +181,7 @@ def request(
     action: str,
     target_id: str,
     require_echo: bool = False,
+    require_procl: bool = False,
 ) -> dict[str, Any]:
     trip = trips.get_trip(conn, trip_id)
     bookings.expire_holds(conn, trip_id)
@@ -193,6 +194,8 @@ def request(
     kind, target_kind = ACTIONS[action]
     accepted_amounts: list[int] | None = None
     penalty_for_spec = 0
+    procl_stamp: str | None = None
+    procl_flight_code: str | None = None
 
     if target_kind == "booking":
         if str(target_id).startswith("qte_"):
@@ -207,6 +210,9 @@ def request(
                 f"{action} needs a {kind}, but that booking is a {row['kind']}",
                 booking_id=target_id,
             )
+        procl_stamp = row["start_at"]
+        if row["kind"] == "flight":
+            procl_flight_code = row["item_id"]
         amount, summary, target_id, entity_tokens, forbidden, disambiguations, dest_code = _from_booking(trip, row)
         if action.startswith("cancel_"):
             penalty_for_spec = bookings.penalty_for(row["kind"], amount) if row["status"] == "confirmed" else 0
@@ -249,6 +255,10 @@ def request(
         amount, summary, target_id, entity_tokens, forbidden, disambiguations, dest_code = _from_quote(
             conn, trip, target_id, kind
         )
+        q_item = inventory.resolve_quote(conn, trip["trip_id"], target_id, kind)
+        procl_stamp = q_item.get("depart_at") or q_item.get("start_at")
+        if kind == "flight":
+            procl_flight_code = q_item.get("item_id")
         price_line = f"it costs {trust_voice.phonetic_amount(amount)}"
         if action.startswith("change_"):
             old = bookings.find_active(conn, trip_id, kind)
@@ -275,12 +285,24 @@ def request(
 
     prefs = trip["preferences"] if isinstance(trip.get("preferences"), dict) else {}
     requires_echo = bool(require_echo or prefs.get("echo_seal") or trust_voice.echo_seal_env_enabled())
+    requires_procl = bool(require_procl or prefs.get("procl_lock") or trust_voice.procl_lock_env_enabled())
     pin_required = trips.has_voice_pin(conn, trip_id)
+
+    procl_lock = trust_voice.compute_procl_challenge(
+        amount_paise=amount,
+        dest_code=dest_code,
+        origin_code=trip.get("origin"),
+        stamp=procl_stamp or trip.get("start_date"),
+        flight_code=procl_flight_code,
+        penalty_paise=penalty_for_spec,
+    )
 
     dest_label = inventory.CODE_TO_CITY.get(dest_code, dest_code)
     ask = "Say yes and your voice PIN to go ahead." if pin_required else "Shall I go ahead?"
     if requires_echo:
         ask = f"Repeat back the price ({format_inr_short(amount)}) and {dest_label}. {ask}"
+    elif requires_procl:
+        ask = f"{procl_lock['prompt']} {ask}"
 
     core_phrase = f"{summary}. {price_line[0].upper()}{price_line[1:]}. {ask}"
     traps = trust_voice.scan_traps(conn, trip_id, action=action, target_id=target_id)
@@ -298,7 +320,9 @@ def request(
         disambiguations=disambiguations,
         prompt=echo_prompt,
         example_reply=example_reply,
+        procl_lock={**procl_lock, "requires_procl": requires_procl},
     )
+    echo_spec["requires_procl"] = requires_procl
 
     token = db.new_id("apr")
     expires_at = db.expires_after(config.APPROVAL_TTL_SECONDS)
@@ -326,6 +350,7 @@ def request(
         amount_paise=amount,
         requires_pin=pin_required,
         requires_echo=requires_echo,
+        requires_procl=requires_procl,
     )
     seal, _, _ = trust_voice.trip_voice_seal(conn, trip_id)
     return {
@@ -337,6 +362,8 @@ def request(
         "amount": format_inr_short(amount),
         "requires_pin": pin_required,
         "requires_echo": requires_echo,
+        "requires_procl": requires_procl,
+        "procl_lock": procl_lock,
         "echo_challenge": {
             "prompt": echo_prompt,
             "expected_facts": ["amount_rupees", "entity_or_city"],
@@ -428,15 +455,17 @@ def require(
             )
 
     requires_echo = bool(row["requires_echo"]) if "requires_echo" in row.keys() else False
+    raw_spec = row["echo_spec"] if "echo_spec" in row.keys() else None
+    echo_spec = json.loads(raw_spec) if raw_spec else {"amount_paise": int(row["amount_paise"]), "accepted_amounts_paise": [int(row["amount_paise"])]}
+    requires_procl = bool(echo_spec.get("requires_procl"))
     has_echo_input = spoken_echo is not None and str(spoken_echo).strip() != ""
-    if requires_echo or has_echo_input:
-        raw_spec = row["echo_spec"] if "echo_spec" in row.keys() else None
-        echo_spec = json.loads(raw_spec) if raw_spec else {"amount_paise": int(row["amount_paise"]), "accepted_amounts_paise": [int(row["amount_paise"])]}
+    if requires_echo or requires_procl or has_echo_input:
         trust_voice.verify_spoken_echo(
             spoken_echo,
             echo_spec=echo_spec,
             action=action,
             requires_echo=requires_echo,
+            requires_procl=requires_procl,
         )
 
     conn.execute("UPDATE approvals SET consumed_at = ? WHERE id = ?", (db.utcnow(), token))

@@ -284,6 +284,7 @@ def _search_flights(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str,
     if not origin or not destination:
         raise InvalidInput("origin and destination are required when trip_id is omitted")
     results = inventory.search_flights(str(origin), str(destination), str(depart_date))
+    capacity.annotate(conn, results)
     if trip_id:
         inventory.attach_quotes(conn, trip_id, results)
     prefs = json.loads(trip["preferences"] or "{}") if trip else {}
@@ -292,6 +293,7 @@ def _search_flights(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str,
     if trip_id:
         spare = ledger.headroom(conn, trip_id)
         affordable = [item for item in ranking["ranked"] if item["price_paise"] <= spare]
+        stress = trust_voice.stress_replay_itinerary(conn, trip_id, candidate=ranking.get("recommended"))
         return {
             "trip_id": trip_id,
             "provider": config.PROVIDER_MODE,
@@ -300,6 +302,7 @@ def _search_flights(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str,
             "unallocated_budget_paise": spare,
             "unallocated_budget": format_inr_short(spare),
             "affordable_item_ids": [item["item_id"] for item in affordable],
+            "stress_replay": stress,
             **ranking,
             "spoken": (
                 f"{len(results)} flights on {depart_date}. " + ranking["spoken"]
@@ -608,6 +611,7 @@ def _reset_demo_data(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str
         "refunds",
         "approvals",
         "staged_plans",
+        "mental_models",
         "capacity_reservations",
         "bookings",
         "quotes",
@@ -694,6 +698,7 @@ def _request_approval(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[st
         action=_str(args, "action"),
         target_id=_str(args, "target_id"),
         require_echo=_bool(args, "require_echo", default=False),
+        require_procl=_bool(args, "require_procl", default=False),
     )
 
 
@@ -860,8 +865,10 @@ def _preview_budget_impact(conn: sqlite3.Connection, args: dict[str, Any]) -> di
     blocking_reason: str | None = None
     kind = action.split("_")[1] if "_" in action else "activity"
 
+    stress_candidate: dict[str, Any] | None = None
     if action in ("hold_flight", "hold_hotel", "book_activity"):
         item = inventory.resolve_quote(conn, trip_id, target_id, kind, consume=False)
+        stress_candidate = item
         price = int(item["price_paise"])
         projected = available_before - price
         budget_ok = projected >= 0
@@ -956,6 +963,7 @@ def _preview_budget_impact(conn: sqlite3.Connection, args: dict[str, Any]) -> di
         )
     else:  # change_flight / change_hotel
         new_item = inventory.resolve_quote(conn, trip_id, target_id, kind, consume=False)
+        stress_candidate = new_item
         old = bookings.find_active(conn, trip_id, kind)
         old_eff = _effective_booking_status(old) if old is not None else "none"
         old_active = old is not None and old_eff in bookings.ACTIVE_STATUSES
@@ -993,6 +1001,10 @@ def _preview_budget_impact(conn: sqlite3.Connection, args: dict[str, Any]) -> di
                 f"{format_inr_short(shortfall)} after {format_inr_short(fee)} fee."
             )
 
+    stress = trust_voice.stress_replay_itinerary(conn, trip_id, candidate=stress_candidate)
+    if stress["cliff_first"] and feasible:
+        spoken = f"{stress['stress_summary']} {spoken}"
+
     return {
         "trip_id": trip_id,
         "action": action,
@@ -1006,6 +1018,7 @@ def _preview_budget_impact(conn: sqlite3.Connection, args: dict[str, Any]) -> di
         "feasible": feasible,
         "blocking_reason": blocking_reason,
         "shortfall_paise": shortfall,
+        "stress_replay": stress,
         "spoken": spoken,
     }
 
@@ -1088,6 +1101,18 @@ def _verify_spoken_claim(conn: sqlite3.Connection, args: dict[str, Any]) -> dict
         claimed_destination=claimed_dest,
         claimed_seal=claimed_seal,
         claimed_fee_free=claimed_fee_free,
+    )
+
+
+def _sync_mental_model(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    trip_id, _ = _trip_defaults(conn, args)
+    bookings.expire_holds(conn, trip_id)
+    return trust_voice.sync_mental_model(
+        conn,
+        trip_id,
+        acknowledge=_bool(args, "acknowledge", default=True),
+        save_branch=_str(args, "save_branch", required=False),
+        switch_branch=_str(args, "switch_branch", required=False),
     )
 
 
@@ -1405,6 +1430,10 @@ TOOLS: dict[str, dict[str, Any]] = {
                     "type": "boolean",
                     "description": "Optional. If true, require traveler EchoSeal readback (spoken_echo) before executing.",
                 },
+                "require_procl": {
+                    "type": "boolean",
+                    "description": "Optional. If true, require PROCL 1-2 word orthogonal contrast cue in spoken_echo.",
+                },
             },
             ["trip_id", "action", "target_id"],
         ),
@@ -1618,6 +1647,23 @@ TOOLS: dict[str, dict[str, Any]] = {
         ),
         "handler": _preview_budget_impact,
         "mutating": False,
+    },
+    "sync_mental_model": {
+        "description": (
+            "Mental-Model Diff Synchronization (MMDS): compute minimal causal diff from last heard state, "
+            "emit a 2-number Conservation Beat (spent vs spendable left), and optionally save or compare named voice branches."
+        ),
+        "inputSchema": _schema(
+            {
+                "trip_id": _TRIP_ID,
+                "acknowledge": {"type": "boolean", "description": "If true (default), advance the acknowledged snapshot."},
+                "save_branch": {"type": "string", "description": "Optional handle name (e.g. 'Alpha') to bookmark current state."},
+                "switch_branch": {"type": "string", "description": "Optional branch handle name to diff live state against."},
+            },
+            ["trip_id"],
+        ),
+        "handler": _sync_mental_model,
+        "mutating": True,
     },
 }
 

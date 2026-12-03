@@ -273,3 +273,110 @@ def test_official_mcp_sdk_public_mode_full_workflow(env):
     assert out["confirmed_status"] == "confirmed"
     assert out["ledger_ok"] is True
     assert out["reset_ok"] is True
+
+
+async def _run_2026_07_28_discover(url: str) -> dict:
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    async with streamable_http_client(url) as streams:
+        read, write = (streams[0], streams[1]) if isinstance(streams, tuple) else (streams.read, streams.write)
+        async with ClientSession(read, write) as session:
+            disc = await session.discover()
+            ping_res = await session.send_ping()
+            tools_res = await session.list_tools()
+            prompts_res = await session.list_prompts()
+            prompt_get = await session.get_prompt(
+                "plan_screenless_trip",
+                {"origin": "Delhi", "destination": "Goa", "budget_rupees": "30000"},
+            )
+            res_list = await session.list_resources()
+            res_tpl = await session.list_resource_templates()
+            read_res = await session.read_resource("trip://firewall/invariants")
+
+            created = await session.call_tool(
+                "create_trip",
+                {
+                    "user_id": "Judge",
+                    "origin": "Delhi, India",
+                    "destination": "Panjim",
+                    "start_date": "12/29/2026",
+                    "end_date": "01/02/2027",
+                    "budget_rupees": "20000 INR",
+                },
+            )
+            tid = (created.structured_content or {})["trip_id"]
+            fl = await session.call_tool("search_flights", {"trip_id": tid})
+
+            tight = await session.call_tool(
+                "create_trip",
+                {"user_id": "Judge", "origin": "Delhi", "destination": "Mumbai", "budget_rupees": "5000"},
+            )
+            tight_id = (tight.structured_content or {})["trip_id"]
+            fl_tight = await session.call_tool("search_flights", {"trip_id": tight_id})
+            q_tight = (fl_tight.structured_content or {})["ranked"][0]["quote_id"]
+            err_res = await session.call_tool("hold_flight", {"trip_id": tight_id, "quote_id": q_tight})
+            return {
+                "supported_versions": list(disc.supported_versions),
+                "ping_ok": ping_res is not None,
+                "tool_count": len(tools_res.tools),
+                "prompt_count": len(prompts_res.prompts),
+                "prompt_messages": len(prompt_get.messages),
+                "resource_count": len(res_list.resources),
+                "resource_templates": list(res_tpl.resource_templates),
+                "invariants_read": bool(read_res.contents),
+                "created_err": created.is_error,
+                "fl_err": fl.is_error,
+                "overbudget_err": err_res.is_error,
+                "overbudget_text": err_res.content[0].text,
+            }
+
+
+def test_mcp_2026_07_28_discover_and_pna_over_http(env):
+    port = _free_port()
+    base = f"http://127.0.0.1:{port}"
+    proc_env = {
+        **os.environ,
+        "TRIP_DB": str(env / "discover.db"),
+        "TRIP_DATA_DIR": str(env / "data"),
+        "TRIP_KEYS_DIR": str(env / "keys"),
+        "TRIP_PUBLIC_MCP": "1",
+        "PYTHONPATH": str(ROOT),
+    }
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"],
+        cwd=str(ROOT),
+        env=proc_env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        _wait(base)
+        out = asyncio.run(_run_2026_07_28_discover(f"{base}/mcp"))
+        opt = httpx.options(
+            f"{base}/mcp",
+            headers={
+                "Origin": "https://claude.ai",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Private-Network": "true",
+            },
+        )
+        assert opt.status_code == 204
+        assert opt.headers.get("access-control-allow-private-network") == "true"
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+    assert "2026-07-28" in out["supported_versions"]
+    assert out["ping_ok"] is True
+    assert out["tool_count"] == 33
+    assert out["prompt_count"] >= 2 and out["prompt_messages"] >= 1
+    assert out["resource_count"] >= 2 and out["resource_templates"] == []
+    assert out["invariants_read"] is True
+    assert out["created_err"] is False and out["fl_err"] is False
+    assert out["overbudget_err"] is True
+    assert "Hint:" in out["overbudget_text"] and "shortfall" in out["overbudget_text"]

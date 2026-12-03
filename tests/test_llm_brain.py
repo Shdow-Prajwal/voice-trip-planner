@@ -31,10 +31,13 @@ def _mock_client(handler):
 
 
 def test_resolve_llm_config_prefers_gemini_then_openrouter(monkeypatch):
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OLLAMA_MODEL", raising=False)
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
     monkeypatch.delenv("TRIP_LLM_PROVIDER", raising=False)
     monkeypatch.delenv("TRIP_LLM_MODEL", raising=False)
 
@@ -50,6 +53,16 @@ def test_resolve_llm_config_prefers_gemini_then_openrouter(monkeypatch):
     cfg2 = resolve_llm_config()
     assert cfg2.provider == "gemini"
     assert cfg2.model == "gemini-flash-latest"
+
+    monkeypatch.setenv("GROQ_API_KEY", "gsk-test")
+    cfg3 = resolve_llm_config()
+    assert cfg3.provider == "groq"
+    assert cfg3.model == "openai/gpt-oss-120b"
+
+    cfg_ollama = resolve_llm_config(provider="ollama")
+    assert cfg_ollama.provider == "ollama"
+    assert cfg_ollama.model == "qwen2.5:7b"
+    assert cfg_ollama.base_url == "http://127.0.0.1:11434/v1/chat/completions"
 
 
 def test_sanitize_schema_for_gemini_strips_unsupported_fields():
@@ -86,7 +99,7 @@ def test_load_dotenv_sets_missing_keys_without_overwriting(tmp_path, monkeypatch
 
 
 def test_clean_for_speech_removes_markdown():
-    raw = "## Options\n- **DG101** at `₹12,000`\n- *SG202* at ₹11,500"
+    raw = "<think>internal chain of thought</think>\n## Options\n- **DG101** at `₹12,000`\n- *SG202* at ₹11,500"
     assert clean_for_speech(raw) == "Options DG101 at ₹12,000 *SG202* at ₹11,500"
     assert clean_for_speech("**Book** `Hotel Sunshine`?") == "Book Hotel Sunshine?"
 
@@ -404,3 +417,57 @@ def test_gemini_falls_back_from_latest_to_stable_on_retriable_error(env):
     assert reply == "Fallback succeeded."
     assert any("gemini-flash-latest" in u for u in tried_urls)
     assert any("gemini-flash-lite-latest" in u for u in tried_urls)
+
+
+def test_groq_fallback_ollama_and_no_hardcoded_prompt_dates(env):
+    from agent.llm_brain import load_system_prompt
+
+    prompt = load_system_prompt(user_id="traveler", today=date(2026, 12, 1))
+    assert "2026-05-01" not in prompt
+    assert "2026-05-04" not in prompt
+    assert "NEVER invent, guess, or default" in prompt
+
+    seen_models: list[str] = []
+
+    def groq_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_models.append(body["model"])
+        assert "api.groq.com" in str(request.url)
+        if body["model"] == "openai/gpt-oss-120b":
+            return httpx.Response(503, json={"error": {"message": "busy"}})
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": "From which city?"}}]},
+        )
+
+    groq_brain = LLMBrain(
+        InProcessApi(user="anna"),
+        provider="groq",
+        api_key="gsk-fake",
+        http_client=_mock_client(groq_handler),
+    )
+    assert groq_brain.turn("Delhi") == "From which city?"
+    assert seen_models == ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
+    assert len(groq_brain._openai_tools_payload()) == 5
+    groq_brain.trip_id = "trip_demo"
+    assert len(groq_brain._openai_tools_payload()) > 20
+
+    ollama_urls: list[str] = []
+
+    def ollama_handler(request: httpx.Request) -> httpx.Response:
+        ollama_urls.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": "Ollama ready."}}]},
+        )
+
+    ollama_brain = LLMBrain(
+        InProcessApi(user="anna"),
+        provider="ollama",
+        http_client=_mock_client(ollama_handler),
+    )
+    assert ollama_brain.turn("Hello") == "Ollama ready."
+    assert ollama_urls == ["http://127.0.0.1:11434/v1/chat/completions"]
+    assert len(ollama_brain._openai_tools_payload()) == 5
+    ollama_brain.trip_id = "trip_local"
+    assert len(ollama_brain._openai_tools_payload()) > 20

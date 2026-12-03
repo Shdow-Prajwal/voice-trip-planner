@@ -14,21 +14,25 @@ app/
   ledger.py        balanced postings, bucket partition, reporting
   inventory.py     seeded providers + expiring quotes
   capacity.py      seats/rooms/slots: reserve, promote, release
-  approvals.py     spoken-confirmation tokens bound to action/target/trip/amount
+  approvals.py     spoken-confirmation tokens bound to action/target/trip/amount (+ optional EchoSeal)
   faults.py        opt-in provider faults for tests
   audit_persist.py durable rejected-action log (written outside the rollback)
   bookings.py      hold/confirm/cancel state machine, refunds, expiry sweep
   trips.py         trip aggregate, budget guard, temporal constraints, status
-  saga.py          change-of-mind orchestration with compensations
-  recommend.py     deterministic ranking, Pareto front, explanations
+  saga.py          change-of-mind orchestration + Joint Disruption Salvage (`staged_plans`)
+  recommend.py     deterministic ranking, HDSS sequencing, Pareto front, explanations
+  trust_voice.py   GlassEar, PROCL, Causal Stress Replay, MMDS & EchoSeal verifier
   certificate.py   reconciliation payload + RSA-2048 signing
-  tools.py         MCP tool registry, approval enforcement, ownership
-  mcp.py           JSON-RPC 2.0, both protocol eras
-  main.py          FastAPI app, auth, Origin checks, SSE
+  xray.py          read-only judge audit snapshot for `/xray`
+  xray_ui.py       self-contained offline HTML/JS for Judge Audit X-Ray
+  tools.py         33 MCP tools, schemas, approval enforcement, ownership
+  mcp.py           JSON-RPC 2.0, `initialize` (`2024-11-05`..`2025-11-25`) + `2026-07-28` `server/discover`
+  main.py          FastAPI app, auth, Origin/PNA checks, SSE, `/xray`
 agent/
   api.py           HttpApi (MCP over HTTP) and InProcessApi
-  brain.py         the conversation policy
-  voice.py         speech in/out with text fallback
+  brain.py         deterministic rule-based conversation policy
+  llm_brain.py     optional Gemini / OpenRouter LLM tool-calling brain + schema sanitization
+  voice.py         speech in/out with Gemini neural TTS/STT and text fallback
   host.py          the loop and CLI
 ```
 
@@ -94,10 +98,46 @@ Reconciliation is `spent + unallocated == initial_budget`. A single ambiguous
 - **Capacity inside the transaction.** `capacity.reserve` counts and inserts under the
   same `BEGIN IMMEDIATE` as the ledger post, so two holds cannot both see the last seat.
 - **Saga plans before it cancels.** `saga.change` computes the affordable ceiling as
-  `headroom + old_price - penalty` *before* touching the old booking. Otherwise a
-  doomed swap would cancel a good booking and only then discover it cannot pay.
+  `headroom + immediate_return` (where confirmed bookings return funds immediately only
+  when `SETTLE_REFUNDS_IMMEDIATELY` is true) *before* touching the old booking. Otherwise
+  a doomed swap would cancel a good booking and only then discover it cannot pay.
+- **Joint Disruption Salvage stages before it runs.** `solve_disruption_salvage` searches
+  Tiers 0–3 (`zero_sacrifice`, `drop_colliding_activity`, `drop_activity_for_budget`,
+  `downgrade_hotel`) under the 5-bucket liquidity invariant and writes a canonical
+  SHA-256-hashed plan to `staged_plans`. `execute_salvage_plan` verifies target rows and
+  replacement capacity *before* cancelling anything, consumes the `execute_salvage`
+  approval token and staged plan atomically, and rolls back cleanly on any fault.
+- **Approval gate validates PIN and EchoSeal before consuming the token.**
+  `approvals.require` checks action, target, trip, amount, expiry, `voice_pin`, and
+  opt-in `EchoSeal` (`spoken_echo` via `trust_voice.verify_spoken_echo`, guarding against
+  `EchoRequired`, twin-digit `AcousticMismatch`, city homophones, and `ParrotEcho`) before
+  marking `consumed_at`, so refused retries never burn a token.
 - **Refusals are logged outside the rollback.** `audit_persist.record` appends to JSONL
-  with `fsync`; a row in a rolled-back transaction would vanish.
+  with recursive `voice_pin`/`pin` redaction and `fsync`; a row in a rolled-back
+  transaction would vanish.
+
+## Voice-safety & MCP `2026-07-28` layers (`trust_voice.py` & `mcp.py`)
+
+- **GlassEar (`app/trust_voice.py`)**:
+  - `voice_seal(chain_head_sha256)` derives a deterministic `Word-NN` checksum from the
+    SHA-256 ledger hash chain head, surfaced on mutations, reads, certificates, and `/xray/state`.
+  - `canonical_equation(money)` emits the exact partition identity omitting zero middle terms.
+  - `scan_traps` (`TrapRadar`) + `format_risk_first` front-load up to two `Warning:` clauses
+    across 6 trap classes (`ITINERARY_COLLISION`, `TIGHT_BUFFER` `<90m` warning-only,
+    `PENALTY_TRAP`, `REFUND_LOCKUP`, `PREFERENCE_DRIFT`, `SILENT_DEFAULT`, `EXPIRY_CLIFF`).
+  - `verify_spoken_claim` audits spoken spent, spendable remaining (catching unallocated vs
+    held/pending-refund traps), destination, fee-free claims, and `VoiceSeal` against SQLite.
+- **Opt-In EchoSeal (`app/trust_voice.py` & `app/approvals.py`)**:
+  - Default trips leave `requires_echo=False`; opt in via `request_approval(..., require_echo=True)`,
+    `preferences.echo_seal=True`, or `TRIP_ECHO_SEAL=1`.
+  - `request_approval` includes phonetic disambiguations (twin-digit pairs like `one-five thousand`,
+    confusable cities like `Goa, West Coast (G-O-I)` vs `Guwahati`, and `6-Echo-` for `6E` codes).
+- **MCP `2026-07-28` discovery & strict JSON-RPC (`app/mcp.py`)**:
+  - `server/discover`, `prompts/*`, `resources/*`, `tools/list`, and `tools/call` include
+    the wire fields required by `mcp` 2.3.0 `ClientSession.discover()` (`resultType`,
+    `cacheScope`, `ttlMs`, `_meta["io.modelcontextprotocol/serverInfo"]`).
+  - `ToolError` replies include `Hint:` and key `details` in `content[0].text`, and
+    non-dict `params`/`arguments` (including falsy `[]`, `""`, `False`, `0`) are rejected strictly.
 
 ## Why the brain is not an LLM
 
@@ -131,9 +171,10 @@ touching the ledger, approval gate or invariants.
 | `test_disruption_and_pin` | spoken Voice PIN enforcement, live disruption detection, atomic recovery saga |
 | `test_recommend` | deterministic flight comparison phrasing |
 | `test_mcp_interop` | the official `mcp` 2.3.0 SDK client, over real HTTP |
-| `test_public_mcp` | open `TRIP_PUBLIC_MCP=1` mode: no auth, CORS, `GET`/`DELETE /mcp`, stateless search, `reset_demo_data` |
+| `test_public_mcp` | open `TRIP_PUBLIC_MCP=1` mode: no auth, CORS/PNA, `GET`/`DELETE /mcp`, stateless search, `reset_demo_data`, `mcp` 2.3.0 `2026-07-28` `discover()` |
 | `test_judge_experience` | JSON floats, parameter aliases, `recommend_trip_packages`, `update_budget`, dry-run preview, hash chains, concurrent stress, full fuzz invariants |
-| `test_root_cause_fixes` | per-trip `verify_ledger`, read-only `xray.snapshot`, `delta_rupees` idempotency, lifecycle/capacity dry runs, PIN retry preservation, JSON/batch errors |
+| `test_root_cause_fixes` | Wave 1 & 2 audit regressions: per-trip `verify_ledger`, read-only `xray.snapshot`, ownership/`trip_id` & `budget_paise` guards, legacy DB migration, zero-paise refunds, certificate statements & key regen, deferred-refund swap ceiling, MCP strictness/`ToolError.hint`/PNA/origins, PIN redaction, money/inventory/recommend edges, Brain & LLMBrain rollback/schemas |
+| `test_glass_ear_salvage_echo` | GlassEar (`VoiceSeal`, `canonical_equation`, `TrapRadar`, `verify_spoken_claim`), Joint Disruption Salvage (Tiers 1–3, simulated fault rollback, deferred-refund liquidity refusal), and Opt-In EchoSeal (`require_echo`, `preferences.echo_seal`, `TRIP_ECHO_SEAL=1`, twin-digit/homophone/parrot rejections, `6-Echo-`) |
 
 Run one file while working:
 

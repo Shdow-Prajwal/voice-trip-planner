@@ -54,17 +54,17 @@ replacement quote, then follow the normal `request_approval` -> `change_flight` 
 
 ## Trip setup
 
-Collect origin, destination, outbound date, return date, budget, and preferences.
-Then call `create_trip`:
+Collect origin, destination, outbound date, return date, budget, and preferences from the traveler before calling `create_trip`.
+**Never invent, guess, or assume missing cities, dates, or budget** — if any required field (especially dates, origin city, or budget) was not spoken clearly, ask the traveler for that missing detail first, one question at a time.
 
 ```json
 {
-  "user_id": "traveler",
-  "origin": "Delhi",
-  "destination": "Mumbai",
-  "start_date": "2026-05-01",
-  "end_date": "2026-05-04",
-  "budget_rupees": "40000",
+  "user_id": "<authenticated_user_id>",
+  "origin": "<spoken_origin_city>",
+  "destination": "<spoken_destination_city>",
+  "start_date": "<YYYY-MM-DD>",
+  "end_date": "<YYYY-MM-DD>",
+  "budget_rupees": "<spoken_budget>",
   "preferences": {"flight_preference": "morning", "min_hotel_rating": 4}
 }
 ```
@@ -76,10 +76,10 @@ server refuses trips created for anyone else.
 
 1. `search_flights` → `recommended`, `ranked`, `pareto_ids`, and an `explanation`
    generated from the numbers. Use that explanation; do not add reasons of your own.
-2. Offer two or three by number: "Option 1 … Option 2 …".
-3. On a choice: `hold_flight` with its `quote_id`. Then `request_approval` for
-   `confirm_flight`, read the phrase, and confirm on yes.
+2. Offer two or three flights or hotels by number: "Option 1 … Option 2 … Option 3 …".
+3. On a choice: `hold_flight` with its `quote_id`. If the traveler asks to **confirm**, call `request_approval` for `confirm_flight`, read the phrase, and confirm on yes. If the traveler says **"hold it and show me hotels first"** (or defers confirming), do NOT call `request_approval` yet — immediately call `search_hotels(trip_id=...)` and read out 2–3 hotel options.
 4. Repeat for hotels, then activities (`book_activity`, no hold).
+5. After `update_budget` raises the budget, immediately resume the traveler's pending request (e.g., call `search_hotels` or `search_flights` and read the newly affordable options) instead of jumping back to an earlier flight hold.
 
 Each search result carries `capacity_total`, `capacity_used`, `capacity_remaining`. If
 `capacity_remaining` is 0, say the option is sold out rather than offering it. A hold can

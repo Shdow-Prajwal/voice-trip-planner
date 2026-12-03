@@ -87,7 +87,7 @@ remains 100% screenless.
 not touch an existing database, point `TRIP_DB` elsewhere instead of deleting; see
 [`docs/operations.md`](docs/operations.md).
 
-116 tests. The finale pins every figure: committed **₹26,500**, fees **₹500**,
+129 tests. The finale pins every figure: committed **₹26,500**, fees **₹500**,
 spent **₹27,000**, refunds **₹29,500**, unallocated **₹13,000**, and
 `spent + unallocated = ₹40,000`.
 
@@ -112,30 +112,41 @@ spent **₹27,000**, refunds **₹29,500**, unallocated **₹13,000**, and
 | `test_disruption_and_pin` | spoken Voice PIN enforcement, live disruption detection, atomic recovery saga |
 | `test_recommend` | deterministic flight comparison phrasing (`more` vs `less`) |
 | `test_mcp_interop` | the official `mcp` 2.3.0 SDK client, over real HTTP |
-| `test_public_mcp` | open `TRIP_PUBLIC_MCP=1` mode: no auth, CORS, `GET`/`DELETE /mcp`, stateless search, `reset_demo_data`, live HTTP SDK |
+| `test_public_mcp` | open `TRIP_PUBLIC_MCP=1` mode: no auth, CORS/PNA, `GET`/`DELETE /mcp`, stateless search, `reset_demo_data`, live `mcp` 2.3.0 `2026-07-28` `discover()` |
 | `test_judge_experience` | JSON floats, aliases, multi-package solver, `update_budget`, dry-run preview, hash chains, concurrent stress, fuzz invariants |
-| `test_root_cause_fixes` | per-trip `verify_ledger`, read-only `xray.snapshot`, `delta_rupees` idempotency, lifecycle/capacity dry runs, PIN retry preservation, JSON/batch errors |
+| `test_root_cause_fixes` | Wave 1 & 2 audit regressions: per-trip `verify_ledger`, read-only `xray.snapshot`, ownership/`budget_paise` guards, legacy DB migration, zero-paise refunds, certificate statements & key regen, deferred-refund swaps, MCP strictness/`ToolError.hint`/PNA/origins, PIN redaction, money/inventory/recommend edges, Brain & LLMBrain rollback/schemas |
+| `test_glass_ear_salvage_echo` | GlassEar (`VoiceSeal`, `canonical_equation`, `TrapRadar`, `verify_spoken_claim`), PROCL orthogonal confirmation locking, Smith-rule HDSS + causal closure stress replay, MMDS mental-model diffs & branches, Server-Direct readback, VAD barge-in, Joint Disruption Salvage, and Opt-In EchoSeal |
 
-## Tools
+## Tools (33 total)
 
 | Tool | Money effect |
 |---|---|
-| `create_trip` / `update_budget` | opens or safely adjusts the budget via balanced double-entry postings |
-| `search_flights` / `search_hotels` / `search_activities` | none; issues quotes and shows capacity |
+| `create_trip` / `get_trip` / `update_budget` | opens, inspects, or safely adjusts the budget via balanced double-entry postings |
+| `search_flights` / `search_hotels` / `search_activities` | none; issues quotes, HDSS scarcity ordering, causal stress replay, and capacity |
 | `recommend_trip_packages` | solves budget- & timing-safe Flight + Hotel + Activity bundles in 1 call |
-| `preview_budget_impact` | read-only dry run for holds, swaps, bookings, and cancellations |
-| `request_approval` | none; returns a token + the sentence to speak |
+| `preview_budget_impact` | read-only dry run + causal stress replay for holds, swaps, salvage plans, bookings, and cancellations |
+| `request_approval` | none; returns a token + phonetic/TrapRadar/PROCL phrase (`require_echo`, `require_procl` opt-ins) |
 | `hold_flight` / `hold_hotel` | available → held, reserves one seat/room |
-| `confirm_flight` / `confirm_hotel` | held → committed (needs `approval_token`) |
-| `book_activity` | available → committed, no hold (needs `approval_token`) |
+| `confirm_flight` / `confirm_hotel` | held → committed (needs `approval_token`, optional `voice_pin` / `spoken_echo`) |
+| `book_activity` | available → committed, no hold (needs `approval_token`, optional `voice_pin` / `spoken_echo`) |
 | `cancel_*` | held → available; or committed → refund + fee (needs `approval_token`) |
 | `change_flight` / `change_hotel` | cancel + refund + rebook as one saga (needs `approval_token`) |
 | `settle_refund` | refunds_pending → available, once |
-| `set_voice_pin` | locks money-moving approvals behind a spoken 4–8 digit PIN |
-| `simulate_disruption` | detects delay/cancellation collisions and computes budget-safe swaps |
-| `get_itinerary` / `get_budget` / `get_ledger` | none; `get_ledger` recomputes from postings |
+| `set_voice_pin` | locks money-moving approvals behind a spoken 4–8 char/digit PIN |
+| `simulate_disruption` | detects delay/cancellation collisions and computes budget-safe swaps (or `salvage_hint`) |
+| `solve_disruption_salvage` / `execute_salvage_plan` | joint multi-leg recovery across flight, hotel, and activities (Tiers 0–3) with `staged_plans` + atomic execution |
+| `get_itinerary` / `get_budget` / `get_ledger` | none; surfaces `VoiceSeal`, `spoken_equation`, `TrapRadar`; `get_ledger` recomputes from postings |
+| `verify_spoken_claim` | none; GlassEar read-only auditor checking spoken spent/remaining/destination/fee/VoiceSeal claims against SQLite |
+| `sync_mental_model` | Mental-Model Diff Synchronization (MMDS): causal diff from last-heard state, 2-number Conservation Beat, and voice comparison branches |
 | `issue_certificate` / `export_certificate` / `verify_certificate` | none; signs / writes / checks |
-| `reset_demo_data` | resets trips, bookings, holds, and audit rows for clean judge demos |
+| `reset_demo_data` | resets trips, bookings, holds, staged salvage plans, mental models, and audit rows for clean judge demos |
+
+## Voice Trust & Safety Layers
+
+- **GlassEar & Causal Stress Replay** (`app/trust_voice.py`): derives a deterministic `VoiceSeal` (`Word-NN`) from the ledger SHA-256 chain head, formats `canonical_equation`, front-loads `TrapRadar` `Warning:` clauses, computes causal closure + 3-scenario counterfactual stress replay (`+2h delay`, `+1d shift`, `-24h cancel`), and verifies spoken claims via `verify_spoken_claim`.
+- **PROCL & Opt-In EchoSeal** (`app/approvals.py` & `app/trust_voice.py`): computes Acoustic Confusion Hazard across the 59-city catalog and price/time twins; `PROCL` (`require_procl`, `preferences.procl_lock`, `TRIP_PROCL_LOCK=1`) locks approvals with 1–2 word orthogonal semantic cues, while `EchoSeal` (`require_echo`, `preferences.echo_seal`, `TRIP_ECHO_SEAL=1`) enforces acoustic/anti-parrot readbacks without burning tokens on failure.
+- **HDSS Spoken Sequencing & VAD Barge-In** (`app/recommend.py` & `agent/voice.py`): orders flight playback by Smith's regret-decay rate per TTS second ($\dot{R}_i / T_{\text{TTS}}$), computes dynamic TTS hold windows, and supports microphone RMS energy VAD + keyboard barge-in with interrupt callbacks alongside Server-Direct Approval Readback in `LLMBrain`.
+- **Joint Disruption Salvage & MMDS** (`app/saga.py` & `app/trust_voice.py`): stages atomic multi-leg recovery plans (`staged_plans` + `execute_salvage_plan`) and tracks acknowledged spoken snapshots (`mental_models` + `sync_mental_model`).
 
 `GET /money/{trip_id}` and `POST /certificate/verify` exist for judges who want to check
 the numbers without speaking. `/health` is public; everything else needs the bearer token
@@ -158,8 +169,8 @@ that, so nobody has to overclaim:
 | Legacy handshake | `initialize` + `notifications/initialized` | 2024-11-05 → 2025-11-25 |
 | Modern envelope | `server/discover` | 2026-07-28 |
 
-Transport is Streamable HTTP on `/mcp` (`POST`, `GET`, `DELETE`, CORS preflight): JSON
-responses, or SSE when the client sends `Accept: text/event-stream`, plus standard MCP
+Transport is Streamable HTTP on `/mcp` (`POST`, `GET`, `DELETE`, CORS + Private Network Access preflight): JSON
+responses, or SSE when the client sends `Accept: text/event-stream`, full `mcp` 2.3.0 `ClientSession.discover()` (`2026-07-28`) compatibility, plus standard MCP
 `prompts/*` and `resources/*` (`trip://firewall/invariants`, `trip://xray/snapshot`).
 
 ## Layout
@@ -173,19 +184,20 @@ app/
   ledger.py        balanced postings, bucket partition, reporting
   inventory.py     seeded providers + expiring quotes
   capacity.py      seats/rooms/slots, reserve/release/promote
-  approvals.py     spoken-confirmation tokens bound to amount and target
+  approvals.py     spoken-confirmation tokens bound to amount and target (+ optional EchoSeal)
   faults.py        opt-in provider faults for tests
   audit_persist.py durable rejected-action log (outside rollback)
   bookings.py      hold/confirm/cancel state machine, refunds, expiry sweep
   trips.py         trip aggregate, budget guard, temporal constraints, status
-  saga.py          change-of-mind orchestration with compensations
-  recommend.py     deterministic ranking, Pareto front, explanations
+  saga.py          change-of-mind orchestration + Joint Disruption Salvage (`staged_plans`)
+  recommend.py     deterministic ranking, HDSS sequencing, Pareto front, explanations
+  trust_voice.py   GlassEar, PROCL, Causal Stress Replay, MMDS & EchoSeal verifier
   certificate.py   reconciliation payload + RSA-2048 signing
   xray.py          read-only judge audit snapshot for /xray
   xray_ui.py       self-contained offline HTML/JS for Judge Audit X-Ray
-  tools.py         MCP tool registry, approval enforcement, ownership
-  mcp.py           JSON-RPC 2.0, both protocol eras
-  main.py          FastAPI app, auth, Origin checks, SSE, /xray
+  tools.py         33 MCP tools, approval enforcement, ownership
+  mcp.py           JSON-RPC 2.0, both protocol eras (`2024-11-05`..`2025-11-25` & `2026-07-28`)
+  main.py          FastAPI app, auth, Origin/PNA checks, SSE, /xray
 agent/
   api.py           HttpApi (MCP) and InProcessApi
   brain.py         deterministic rule-based conversation policy
