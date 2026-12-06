@@ -82,9 +82,17 @@ server refuses trips created for anyone else.
 5. After `update_budget` raises the budget, immediately resume the traveler's pending request (e.g., call `search_hotels` or `search_flights` and read the newly affordable options) instead of jumping back to an earlier flight hold.
 
 Each search result carries `capacity_total`, `capacity_used`, `capacity_remaining`. If
-`capacity_remaining` is 0, say the option is sold out rather than offering it. A hold can
+`capacity_remaining` is 0, say the option is sold out rather than offering it. If
+`capacity_remaining` is 1 or 2, explicitly warn the traveler that space is scarce (e.g.
+"only 2 seats left") and ask if they want to hold or confirm it right away. A hold can
 still lose the last seat to someone else; that refusal is `NotAvailable`, and nothing was
 charged.
+
+When resuming or confirming an existing choice, call `get_itinerary` first to check
+active holds and bookings rather than asking the traveler to rebook. If a quote or hold
+expired (`QuoteExpired` / `HoldExpired`), immediately re-run `search_flights` or
+`search_hotels` for a fresh `quote_id` and guide the traveler forward without making them
+repeat their trip details.
 
 ## Changes of mind
 

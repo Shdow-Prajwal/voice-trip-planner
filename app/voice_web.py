@@ -37,6 +37,11 @@ _SESSIONS_LOCK = threading.Lock()
 _SESSIONS: OrderedDict[str, _LiveSession] = OrderedDict()
 _GREETING_WAV_LOCK = threading.Lock()
 _GREETING_WAV_B64: str | None = None
+# Text-only TTS results are deterministic, so cache recent sentences. A retry or a
+# repeated approval phrase then costs no Gemini call and cannot trip the quota again.
+_TTS_CACHE_LOCK = threading.Lock()
+_TTS_CACHE: OrderedDict[str, tuple[str, str]] = OrderedDict()
+_TTS_CACHE_MAX = 64
 
 
 def _load_brain(user: str) -> tuple[Any, str]:
@@ -48,7 +53,9 @@ def _load_brain(user: str) -> tuple[Any, str]:
         load_dotenv()
     api = InProcessApi(user=user)
     try:
-        return LLMBrain(api), "llm"
+        # Voice turns pay this model round-trip once per tool step; cap it tightly so
+        # one stalled model cannot freeze the orb for the full client timeout.
+        return LLMBrain(api, timeout=12.0), "llm"
     except LLMConfigError:
         return Brain(api), "rule"
 
@@ -217,7 +224,7 @@ def process_turn(
             pass
 
         pending = bool(getattr(sess.brain, "pending", None))
-        chunks = agent_voice._split_tts_chunks(str(reply), max_words=48)
+        chunks = agent_voice._split_tts_chunks(str(reply), max_words=80)
 
     return {
         "no_speech": False,
@@ -237,6 +244,11 @@ def synthesize_tts_chunk(text: str) -> dict[str, Any]:
     clean = str(text or "").strip()
     if not clean:
         return {"audio_b64": None, "fallback": "speech_synthesis"}
+    with _TTS_CACHE_LOCK:
+        cached = _TTS_CACHE.get(clean)
+        if cached is not None:
+            _TTS_CACHE.move_to_end(clean)
+            return {"audio_b64": cached[0], "mime": cached[1]}
     if clean == _GREETING:
         with _GREETING_WAV_LOCK:
             if _GREETING_WAV_B64 is not None:
@@ -248,6 +260,11 @@ def synthesize_tts_chunk(text: str) -> dict[str, Any]:
     if not wav:
         return {"audio_b64": None, "fallback": "speech_synthesis"}
     b64 = base64.b64encode(wav).decode("ascii")
+    with _TTS_CACHE_LOCK:
+        _TTS_CACHE[clean] = (b64, "audio/wav")
+        _TTS_CACHE.move_to_end(clean)
+        while len(_TTS_CACHE) > _TTS_CACHE_MAX:
+            _TTS_CACHE.popitem(last=False)
     if clean == _GREETING:
         with _GREETING_WAV_LOCK:
             _GREETING_WAV_B64 = b64

@@ -72,6 +72,31 @@ def _principal_from(request: Request) -> tuple[str | None, JSONResponse | None]:
     return principal, None
 
 
+def _is_same_origin_ui(request: Request) -> bool:
+    """True for a fetch() issued by a page this server is serving.
+
+    The `/voice` orb is served by this app but has no login screen, so a browser
+    cannot attach a bearer token to its calls. A same-origin call is therefore
+    trusted exactly like the page itself; every other caller still needs a token,
+    and cross-origin pages are already rejected by `_check_origin`.
+    """
+    if (request.headers.get("sec-fetch-site") or "").strip().lower() == "same-origin":
+        return True
+    origin = (request.headers.get("origin") or "").strip().rstrip("/").lower()
+    host = (request.headers.get("host") or "").strip().lower()
+    if not origin or not host:
+        return False
+    return origin in (f"http://{host}", f"https://{host}")
+
+
+def _voice_principal(request: Request) -> tuple[str | None, JSONResponse | None]:
+    """Bearer token if given, otherwise the implicit principal of the browser UI."""
+    principal, denial = _principal_from(request)
+    if denial is None or _is_same_origin_ui(request):
+        return principal, None
+    return principal, denial
+
+
 def _check_origin(request: Request) -> JSONResponse | None:
     if not config.is_allowed_origin(request.headers.get("origin")):
         return _denied("origin not allowed", status=403)
@@ -417,7 +442,7 @@ def voice_create_session(request: Request) -> JSONResponse:
     denial = _check_origin(request)
     if denial:
         return denial
-    principal, denial = _principal_from(request)
+    principal, denial = _voice_principal(request)
     if denial:
         return denial
     db.ensure_schema()
@@ -429,7 +454,7 @@ def voice_delete_session(session_id: str, request: Request) -> JSONResponse:
     denial = _check_origin(request)
     if denial:
         return denial
-    principal, denial = _principal_from(request)
+    principal, denial = _voice_principal(request)
     if denial:
         return denial
     deleted = voice_web.delete_session(session_id, principal=principal)
@@ -443,7 +468,7 @@ async def voice_turn(request: Request) -> JSONResponse:
     denial = _check_origin(request)
     if denial:
         return denial
-    principal, denial = _principal_from(request)
+    principal, denial = _voice_principal(request)
     if denial:
         return denial
     body, err = await _read_json_object(request)
@@ -473,7 +498,7 @@ async def voice_tts(request: Request) -> JSONResponse:
     denial = _check_origin(request)
     if denial:
         return denial
-    _, denial = _principal_from(request)
+    _, denial = _voice_principal(request)
     if denial:
         return denial
     body, err = await _read_json_object(request)

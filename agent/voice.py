@@ -26,7 +26,10 @@ from typing import Callable
 import httpx
 
 _SAPI = None
-_TTS_MODELS = ("gemini-2.5-flash-preview-tts", "gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts")
+# Fastest working model first. The 2.5 preview is kept as a last resort because it
+# is frequently quota-exhausted (429) and would otherwise add a failed round-trip
+# to every sentence.
+_TTS_MODELS = ("gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts", "gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts")
 _STT_MODELS = ("gemini-flash-lite-latest", "gemini-3.5-flash-lite")
 _GROQ_WHISPER_MODELS = ("whisper-large-v3-turbo", "whisper-large-v3")
 _STT_VOCAB_PROMPT = (
@@ -34,7 +37,12 @@ _STT_VOCAB_PROMPT = (
     "Jaipur, Udaipur, Guwahati, Kochi, Pune, Patna, Akasa Air, IndiGo, Air India, SpiceJet, "
     "Vistara, 6E, DG101, QP101, rupees, thousand, hold, confirm, cancel, quit."
 )
+# A 404/400 means the model does not exist for this key -> disable it for the process.
+# A 429, 5xx, or timeout is transient -> cool the model down so the next sentence tries
+# the others, but let it back in later instead of permanently killing neural voice.
 _EXHAUSTED_TTS_MODELS: set[str] = set()
+_TTS_MODEL_COOLDOWN_UNTIL: dict[str, float] = {}
+_TTS_MODEL_COOLDOWN_SECONDS = 20.0
 
 
 def _gemini_key() -> str | None:
@@ -205,29 +213,43 @@ def _synthesize_gemini_wav(text: str, api_key: str) -> bytes | None:
         },
     }
     headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+    now = time.monotonic()
     for model in _TTS_MODELS:
         if model in _EXHAUSTED_TTS_MODELS:
             continue
+        if now < _TTS_MODEL_COOLDOWN_UNTIL.get(model, 0.0):
+            continue
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         try:
-            resp = httpx.post(url, headers=headers, json=payload, timeout=12.0)
-            if resp.status_code in (404, 429):
-                _EXHAUSTED_TTS_MODELS.add(model)
-                continue
-            if resp.status_code >= 400:
-                continue
-            candidates = resp.json().get("candidates") or []
-            parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
-            for part in parts:
-                inline = part.get("inlineData") or {}
-                b64 = inline.get("data")
-                if b64:
-                    raw = base64.b64decode(b64)
-                    wav = _ensure_wav(raw, str(inline.get("mimeType") or "audio/wav"))
-                    if wav[:4] == b"RIFF":
-                        return wav
+            # Short timeout: a TTS call that has not answered in a few seconds is
+            # already useless to an interactive voice turn, so fail over to the next
+            # model rather than making the traveler wait out a 12s stall.
+            resp = httpx.post(url, headers=headers, json=payload, timeout=8.0)
         except Exception:
+            _TTS_MODEL_COOLDOWN_UNTIL[model] = time.monotonic() + _TTS_MODEL_COOLDOWN_SECONDS
             continue
+        if resp.status_code in (400, 404):
+            _EXHAUSTED_TTS_MODELS.add(model)
+            continue
+        if resp.status_code == 429:
+            _TTS_MODEL_COOLDOWN_UNTIL[model] = time.monotonic() + _TTS_MODEL_COOLDOWN_SECONDS
+            continue
+        if resp.status_code >= 500:
+            _TTS_MODEL_COOLDOWN_UNTIL[model] = time.monotonic() + 5.0
+            continue
+        if resp.status_code >= 400:
+            continue
+        candidates = resp.json().get("candidates") or []
+        parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+        for part in parts:
+            inline = part.get("inlineData") or {}
+            b64 = inline.get("data")
+            if b64:
+                raw = base64.b64decode(b64)
+                wav = _ensure_wav(raw, str(inline.get("mimeType") or "audio/wav"))
+                if wav[:4] == b"RIFF":
+                    return wav
+        _TTS_MODEL_COOLDOWN_UNTIL[model] = time.monotonic() + 5.0
     return None
 
 

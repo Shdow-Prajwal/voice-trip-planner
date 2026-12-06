@@ -52,7 +52,7 @@ def test_resolve_llm_config_prefers_gemini_then_openrouter(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "gem-test")
     cfg2 = resolve_llm_config()
     assert cfg2.provider == "gemini"
-    assert cfg2.model == "gemini-flash-latest"
+    assert cfg2.model == "gemini-flash-lite-latest"
 
     monkeypatch.setenv("GROQ_API_KEY", "gsk-test")
     cfg3 = resolve_llm_config()
@@ -395,12 +395,12 @@ def test_llm_brain_network_failure_preserves_history(env):
     assert len(brain._openai_messages) == 1  # only system prompt remains
 
 
-def test_gemini_falls_back_from_latest_to_stable_on_retriable_error(env):
+def test_gemini_falls_back_from_default_to_next_lite_on_retriable_error(env):
     tried_urls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         tried_urls.append(str(request.url))
-        if "gemini-flash-latest" in str(request.url):
+        if "gemini-flash-lite-latest" in str(request.url):
             return httpx.Response(503, json={"error": {"message": "temporarily overloaded"}})
         return httpx.Response(
             200,
@@ -415,8 +415,8 @@ def test_gemini_falls_back_from_latest_to_stable_on_retriable_error(env):
     )
     reply = brain.turn("Hello")
     assert reply == "Fallback succeeded."
-    assert any("gemini-flash-latest" in u for u in tried_urls)
     assert any("gemini-flash-lite-latest" in u for u in tried_urls)
+    assert any("gemini-3.5-flash-lite" in u for u in tried_urls)
 
 
 def test_groq_fallback_ollama_and_no_hardcoded_prompt_dates(env):

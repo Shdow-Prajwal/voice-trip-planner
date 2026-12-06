@@ -501,6 +501,7 @@ VOICE_HTML = r"""<!DOCTYPE html>
   function setOrbState(nextState) {
     const prev = orbState;
     orbState = nextState;
+    console.log("[voice] setOrbState:", prev, "->", nextState);
     if (!active) {
       statePill.classList.add("hidden");
       return;
@@ -513,8 +514,12 @@ VOICE_HTML = r"""<!DOCTYPE html>
       label = "Mic Muted";
     } else if (nextState === "thinking") {
       label = "Thinking...";
+      // Mic off while thinking
+      stopMicStream();
     } else if (nextState === "speaking") {
       label = pendingApproval ? "Speaking - Confirm" : "Speaking";
+      // Mic off while speaking
+      stopMicStream();
     } else if (nextState === "listening") {
       mode = pendingApproval ? "confirm" : "listening";
       label = pendingApproval ? "Listening (Say Yes to Confirm)" : "Listening - Speak Now";
@@ -528,6 +533,8 @@ VOICE_HTML = r"""<!DOCTYPE html>
         speechSamples = 0;
         playListenTick();
       }
+      // Mic on when listening
+      startMicStream();
     }
     statePill.setAttribute("data-mode", mode);
     stateLabel.textContent = label;
@@ -551,30 +558,60 @@ VOICE_HTML = r"""<!DOCTYPE html>
 
   async function playAudioB64(b64, epoch) {
     if (!audioCtx || epoch !== playbackEpoch) return;
+    console.log("[voice] playAudioB64 start, audioCtx.state:", audioCtx.state);
     if (audioCtx.state === "suspended") {
       try { await audioCtx.resume(); } catch (_) {}
     }
     const raw = atob(b64);
+    console.log("[voice] decoded base64, raw length:", raw.length);
     const bytes = new Uint8Array(raw.length);
     for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-    const decoded = await audioCtx.decodeAudioData(bytes.buffer.slice(0));
-    if (epoch !== playbackEpoch) return;
-    await new Promise((resolve) => {
-      const src = audioCtx.createBufferSource();
-      src.buffer = decoded;
-      if (!outAnalyser) {
-        outAnalyser = audioCtx.createAnalyser();
-        outAnalyser.fftSize = 256;
+    try {
+      const decoded = await audioCtx.decodeAudioData(bytes.buffer.slice(0));
+      console.log("[voice] decodeAudioData OK, duration:", decoded.duration, "sampleRate:", decoded.sampleRate, "channels:", decoded.numberOfChannels);
+      if (epoch !== playbackEpoch) return;
+      await new Promise((resolve) => {
+        const src = audioCtx.createBufferSource();
+        src.buffer = decoded;
+        if (!outAnalyser) {
+          outAnalyser = audioCtx.createAnalyser();
+          outAnalyser.fftSize = 256;
+        }
+        src.connect(outAnalyser);
+        outAnalyser.connect(audioCtx.destination);
+        currentAudioSrc = src;
+        src.onended = () => {
+          if (currentAudioSrc === src) currentAudioSrc = null;
+          console.log("[voice] playback ended");
+          resolve();
+        };
+        src.start(0);
+      });
+    } catch (e) {
+      console.error("[voice] decodeAudioData failed:", e);
+      throw e;
+    }
+  }
+
+  async function fetchTtsChunk(text, epoch) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!active || epoch !== playbackEpoch) return null;
+      try {
+        const resp = await fetch("/voice/tts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text }),
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data && data.audio_b64) return data.audio_b64;
+        }
+      } catch (_) {}
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 320));
       }
-      src.connect(outAnalyser);
-      outAnalyser.connect(audioCtx.destination);
-      currentAudioSrc = src;
-      src.onended = () => {
-        if (currentAudioSrc === src) currentAudioSrc = null;
-        resolve();
-      };
-      src.start(0);
-    });
+    }
+    return null;
   }
 
   async function speakChunks(chunks, isApproval, preloadedB64 = null) {
@@ -585,6 +622,7 @@ VOICE_HTML = r"""<!DOCTYPE html>
     if (isApproval) playConfirmationChime();
 
     if (!hasGeminiTts || preferWebSpeech) {
+      console.log("[voice] speakChunks: using web speech (hasGeminiTts:", hasGeminiTts, "preferWebSpeech:", preferWebSpeech, ")");
       for (const ch of chunks) {
         if (!active || myEpoch !== playbackEpoch) break;
         await speakWebSpeech(ch, myEpoch);
@@ -594,28 +632,21 @@ VOICE_HTML = r"""<!DOCTYPE html>
     }
 
     if (preloadedB64) {
+      console.log("[voice] speakChunks: playing preloaded greeting audio");
       await playAudioB64(preloadedB64, myEpoch);
       if (myEpoch === playbackEpoch && active) setOrbState("listening");
       return;
     }
 
+    console.log("[voice] speakChunks: fetching TTS for chunks:", chunks);
+
     // Sequential TTS fetch avoids Gemini rate-limit 429 bursts and prevents mid-turn voice switching.
     for (let i = 0; i < chunks.length; i++) {
       if (!active || myEpoch !== playbackEpoch) break;
-      let res = null;
-      try {
-        const resp = await fetch("/voice/tts", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text: chunks[i] }),
-        });
-        res = await resp.json();
-      } catch (_) {
-        res = { audio_b64: null };
-      }
+      const b64 = preferWebSpeech ? null : await fetchTtsChunk(chunks[i], myEpoch);
       if (!active || myEpoch !== playbackEpoch) break;
-      if (res && res.audio_b64 && !preferWebSpeech) {
-        await playAudioB64(res.audio_b64, myEpoch);
+      if (b64) {
+        await playAudioB64(b64, myEpoch);
       } else {
         // Lock fallback voice consistently so gender/timbre does not flip back and forth.
         preferWebSpeech = true;
@@ -664,20 +695,46 @@ VOICE_HTML = r"""<!DOCTYPE html>
     }
   }
 
+  function flushCapturedSpeech(minMs = 300) {
+    if (!speakingUser || !audioCtx) return false;
+    speakingUser = false;
+    const captured = speechFrames;
+    const durMs = (speechSamples / audioCtx.sampleRate) * 1000;
+    speechFrames = [];
+    speechSamples = 0;
+    if (durMs >= minMs && captured.length) {
+      const wavB64 = encodeWav16k(captured, audioCtx.sampleRate);
+      submitTurn({ audio_b64: wavB64 });
+      return true;
+    }
+    return false;
+  }
+
   function startWavVadPipeline() {
     micSource = audioCtx.createMediaStreamSource(micStream);
     micAnalyser = audioCtx.createAnalyser();
     micAnalyser.fftSize = 256;
     micSource.connect(micAnalyser);
 
+    // Voice-band filter (250 Hz - 3400 Hz) strips room hum/AC rumble and high-frequency hiss.
+    const hpFilter = audioCtx.createBiquadFilter();
+    hpFilter.type = "highpass";
+    hpFilter.frequency.value = 250;
+    const lpFilter = audioCtx.createBiquadFilter();
+    lpFilter.type = "lowpass";
+    lpFilter.frequency.value = 3400;
+
     scriptNode = audioCtx.createScriptProcessor(2048, 1, 1);
-    micSource.connect(scriptNode);
+    micSource.connect(hpFilter);
+    hpFilter.connect(lpFilter);
+    lpFilter.connect(scriptNode);
     scriptNode.connect(audioCtx.destination);
 
     let calibCount = 0;
     let calibSum = 0;
-    const SILENCE_MS = 1850;
-    const MIN_SPEECH_MS = 420;
+    const SILENCE_MS = 1650;
+    const MIN_SPEECH_MS = 380;
+    const MAX_UTTERANCE_MS = 25000;
     let speechStartMs = 0;
 
     scriptNode.onaudioprocess = (ev) => {
@@ -694,7 +751,7 @@ VOICE_HTML = r"""<!DOCTYPE html>
       if (calibCount < 16 && orbState === "listening") {
         calibCount += 1;
         calibSum += rms;
-        ambientFloor = Math.max(0.012, (calibSum / calibCount) * 2.4);
+        ambientFloor = Math.max(0.012, (calibSum / calibCount) * 1.8);
         return;
       }
 
@@ -712,31 +769,38 @@ VOICE_HTML = r"""<!DOCTYPE html>
         }
       }
 
-      const threshold = Math.max(ambientFloor, 0.018);
+      const startThreshold = Math.max(ambientFloor * 1.45, 0.022);
+      const stopThreshold = Math.max(ambientFloor * 1.12, 0.014);
 
-      if (rms >= threshold) {
-        if (!speakingUser) {
+      if (!speakingUser) {
+        // Continuously adapt noise floor during quiet frames so background chatter doesn't trap VAD.
+        if (rms < startThreshold) {
+          ambientFloor = Math.max(0.010, Math.min(0.08, ambientFloor * 0.96 + rms * 0.04));
+        } else {
           speakingUser = true;
           speechStartMs = now;
-          speechFrames = [];
-          speechSamples = 0;
+          lastVoiceMs = now;
+          speechFrames = [new Float32Array(input)];
+          speechSamples = input.length;
         }
+        return;
+      }
+
+      speechFrames.push(new Float32Array(input));
+      speechSamples += input.length;
+      if (rms >= stopThreshold) {
         lastVoiceMs = now;
-        speechFrames.push(new Float32Array(input));
-        speechSamples += input.length;
-      } else if (speakingUser) {
-        speechFrames.push(new Float32Array(input));
-        speechSamples += input.length;
-        if (now - lastVoiceMs >= SILENCE_MS) {
-          speakingUser = false;
-          const durMs = now - speechStartMs - SILENCE_MS;
-          const captured = speechFrames;
-          speechFrames = [];
-          speechSamples = 0;
-          if (durMs >= MIN_SPEECH_MS && audioCtx) {
-            const wavB64 = encodeWav16k(captured, audioCtx.sampleRate);
-            submitTurn({ audio_b64: wavB64 });
-          }
+      }
+      const timedOut = now - speechStartMs >= MAX_UTTERANCE_MS;
+      if (timedOut || now - lastVoiceMs >= SILENCE_MS) {
+        const durMs = now - speechStartMs - (timedOut ? 0 : SILENCE_MS);
+        speakingUser = false;
+        const captured = speechFrames;
+        speechFrames = [];
+        speechSamples = 0;
+        if (durMs >= MIN_SPEECH_MS && audioCtx) {
+          const wavB64 = encodeWav16k(captured, audioCtx.sampleRate);
+          submitTurn({ audio_b64: wavB64 });
         }
       }
     };
@@ -784,39 +848,21 @@ VOICE_HTML = r"""<!DOCTYPE html>
       if (audioCtx.state === "suspended") await audioCtx.resume();
 
       const sResp = await fetch("/voice/session", { method: "POST" });
-      if (!sResp.ok) throw new Error("session failed");
+      if (!sResp.ok) throw new Error("session failed: HTTP " + sResp.status);
       const sData = await sResp.json();
       sessionId = sData.session_id;
       hasGeminiStt = !!sData.has_gemini_stt;
       hasGeminiTts = !!sData.has_gemini_tts;
 
-      if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-        micStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-        });
-        if (hasGeminiStt) {
-          startWavVadPipeline();
-        } else {
-          micSource = audioCtx.createMediaStreamSource(micStream);
-          micAnalyser = audioCtx.createAnalyser();
-          micAnalyser.fftSize = 256;
-          micSource.connect(micAnalyser);
-          startBrowserSpeechFallback();
-        }
-      } else {
-        startBrowserSpeechFallback();
-      }
+      // Mic stream will be started by setOrbState("listening") after greeting or immediately.
 
       if (sData.chunks && sData.chunks.length) {
         await speakChunks(sData.chunks, false, sData.greeting_audio_b64 || null);
       } else {
         setOrbState("listening");
       }
-    } catch (_) {
+    } catch (err) {
+      console.error("[voice] startSession failed:", err);
       await endSession();
     }
   }
@@ -824,13 +870,27 @@ VOICE_HTML = r"""<!DOCTYPE html>
   async function endSession() {
     active = false;
     pendingApproval = false;
-    setOrbState("idle");
     stopPlayback();
+    setOrbState("idle");
 
     if (webSpeechRec) {
       try { webSpeechRec.onend = null; webSpeechRec.stop(); } catch (_) {}
       webSpeechRec = null;
     }
+    stopMicStream();
+
+    const sid = sessionId;
+    sessionId = null;
+    if (sid) {
+      fetch(`/voice/session/${encodeURIComponent(sid)}`, { method: "DELETE" }).catch(() => {});
+    }
+
+    controls.classList.add("hidden");
+    startWrap.classList.remove("hidden");
+  }
+
+  // Stop the microphone stream and VAD pipeline completely.
+  function stopMicStream() {
     if (scriptNode) {
       try { scriptNode.disconnect(); } catch (_) {}
       scriptNode = null;
@@ -844,33 +904,67 @@ VOICE_HTML = r"""<!DOCTYPE html>
       micStream = null;
     }
     micAnalyser = null;
-    outAnalyser = null;
+  }
 
-    const sid = sessionId;
-    sessionId = null;
-    if (sid) {
-      fetch(`/voice/session/${encodeURIComponent(sid)}`, { method: "DELETE" }).catch(() => {});
+  // Start the microphone stream and VAD pipeline (only during listening).
+  async function startMicStream() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      console.warn("[voice] getUserMedia not available, falling back to browser speech recognition");
+      startBrowserSpeechFallback();
+      return;
     }
-
-    controls.classList.add("hidden");
-    startWrap.classList.remove("hidden");
+    if (micStream) return; // already running
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      // Apply current mute state to new tracks
+      if (muted) {
+        micStream.getAudioTracks().forEach((t) => { t.enabled = false; });
+      }
+      if (hasGeminiStt) {
+        startWavVadPipeline();
+      } else {
+        micSource = audioCtx.createMediaStreamSource(micStream);
+        micAnalyser = audioCtx.createAnalyser();
+        micAnalyser.fftSize = 256;
+        micSource.connect(micAnalyser);
+        startBrowserSpeechFallback();
+      }
+      console.log("[voice] Mic stream started, orbState:", orbState);
+    } catch (err) {
+      console.warn("[voice] getUserMedia failed:", err.name, err.message, "- falling back to browser speech recognition");
+      startBrowserSpeechFallback();
+    }
   }
 
   startBtn.addEventListener("click", startSession);
   endBtn.addEventListener("click", endSession);
-  muteBtn.addEventListener("click", () => {
+  muteBtn.addEventListener("click", async () => {
     muted = !muted;
     muteBtn.classList.toggle("muted", muted);
     if (micStream) {
       micStream.getAudioTracks().forEach((t) => { t.enabled = !muted; });
     }
+    // If currently listening, restart the stream to apply mute state to new tracks
+    if (active && orbState === "listening") {
+      stopMicStream();
+      await startMicStream();
+    }
     if (active) setOrbState(orbState);
   });
-  // Tapping the glowing orb while speaking interrupts cleanly (touch/visual barge-in).
+  // Tapping the glowing orb while speaking interrupts cleanly, or while listening sends captured speech immediately.
   canvas.addEventListener("click", () => {
-    if (active && orbState === "speaking") {
+    if (!active) return;
+    if (orbState === "speaking") {
       stopPlayback();
       setOrbState("listening");
+    } else if (orbState === "listening" && speakingUser) {
+      flushCapturedSpeech(250);
     }
   });
 })();

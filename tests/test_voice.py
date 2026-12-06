@@ -515,6 +515,14 @@ def test_voice_orb_ui_and_live_session_endpoints(env, monkeypatch):
         assert client.get("/voice", headers={"Origin": "https://evil.example"}).status_code == 403
         assert client.post("/voice/session").status_code == 401
 
+        # The orb page is served by this app and cannot attach a bearer token, so its
+        # own same-origin calls are trusted like the page is; anything else is not.
+        ui = {"Origin": "http://127.0.0.1:8000", "Host": "127.0.0.1:8000"}
+        assert client.post("/voice/session", headers={**ui, "Origin": "http://evil.example"}).status_code == 403
+        ui_sess = client.post("/voice/session", headers=ui)
+        assert ui_sess.status_code == 200
+        assert voice_web.delete_session(ui_sess.json()["session_id"]) is True
+
         auth = {"Authorization": "Bearer dev-token"}
         sess = client.post("/voice/session", headers=auth)
         assert sess.status_code == 200

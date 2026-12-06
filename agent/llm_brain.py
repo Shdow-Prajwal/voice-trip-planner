@@ -57,9 +57,12 @@ def load_dotenv(path: Path | None = None) -> int:
             loaded += 1
     return loaded
 
+# Model choice is driven by measured latency, not headline capability: a voice turn
+# pays this cost once per tool round-trip, so a nominally "better" flagship model that
+# takes 20-40s is unusable here. The low-latency aliases below answer in 1-3s.
 DEFAULT_MODELS = {
     "groq": "openai/gpt-oss-120b",
-    "gemini": "gemini-flash-latest",
+    "gemini": "gemini-flash-lite-latest",
     "openrouter": "google/gemini-3.8-flash",
     "openai": "gpt-4o-mini",
     "ollama": "qwen2.5:7b",
@@ -72,11 +75,11 @@ FALLBACK_MODELS: dict[str, tuple[str, ...]] = {
         "openai/gpt-oss-20b",
     ),
     "gemini": (
-        "gemini-flash-latest",
         "gemini-flash-lite-latest",
-        "gemini-3.8-flash",
-        "gemini-3.5-flash",
         "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-flash-latest",
     ),
     "openrouter": (
         "google/gemini-3.8-flash",
@@ -226,8 +229,10 @@ def load_compact_system_prompt(*, user_id: str, today: date) -> str:
         "1. NEVER invent or default missing origin, destination, dates, or budget; ask one question at a time until spoken.\n"
         "2. Resolve spoken dates (e.g. 'December 20') to next upcoming YYYY-MM-DD.\n"
         "3. Never state prices or balances not returned by tools. Always search before holding/booking to get quote_id.\n"
-        "4. Present 2-3 numbered options (Option 1, Option 2, Option 3) for flights and hotels using tool explanations.\n"
+        "4. Present 2-3 numbered options (Option 1, Option 2, Option 3) for flights and hotels using tool explanations. "
+        "Warn when `capacity_remaining` <= 2 ('only N left') and prompt to hold/confirm.\n"
         "5. Hold vs Confirm: If user says hold and show hotels first, call hold_flight WITHOUT request_approval, then search_hotels. "
+        "When confirming or resuming, check `get_itinerary` instead of asking to rebook; if a quote/hold expired, auto-re-search for a fresh quote_id. "
         "After update_budget, immediately re-search hotels/flights instead of revisiting an older hold.\n"
         "6. Money safety: Call request_approval first, read back its exact `phrase`, wait for clear yes, then pass `approval_token` "
         "(and spoken `voice_pin` if `requires_pin: true`, never guess PIN). Use change_flight/change_hotel for swaps, "
