@@ -72,6 +72,19 @@ nothing fails when audio is absent. When `--mic` was asked for, the fallback now
 why on stderr (`[microphone unavailable (...); type instead]`) instead of silently
 switching to the keyboard.
 
+**The browser orb speaks with the robotic web voice instead of Gemini**
+`POST /voice/session` reports `has_gemini_tts`; when it is `false` the server has no
+`GEMINI_API_KEY`/`GOOGLE_API_KEY` (locally that means no `.env` — copy `.env.example`
+and paste the key), so the page deliberately uses `speechSynthesis` and
+`SpeechRecognition`. The server also prints a one-line `[voice] No GEMINI_API_KEY...`
+notice on stderr the first time a session is created.
+
+When the key *is* set, `POST /voice/tts` returns `reason` instead of audio, e.g.
+`no_key`, `gemini-3.8-flash-lite-tts:rate_limited`, `...:http_404` (model not
+available for this key) or `...:empty_audio`. The orb logs that reason as
+`[voice] Gemini TTS unavailable: ...` and retries Gemini after a 60 s cooldown, so a
+transient 429 no longer pins the page to the web voice until reload.
+
 **`--tts` cut replies off, or took minutes**
 The old path created a fresh `pyttsx3` engine per line. Its SAPI5 driver returns from
 `runAndWait()` immediately after the first utterance in a process, so later replies

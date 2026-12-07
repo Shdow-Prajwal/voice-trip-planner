@@ -508,7 +508,7 @@ def test_voice_orb_ui_and_live_session_endpoints(env, monkeypatch):
         assert "Thinking..." in page.text
         assert "Speaking" in page.text
         assert "Mic Muted" in page.text
-        assert "preferWebSpeech" in page.text
+        assert "ttsCooldownUntil" in page.text
         assert "#000000" in page.text
 
         # Origin gate blocks untrusted origins; auth gate protects session endpoints when auth is enabled.
@@ -570,6 +570,9 @@ def test_voice_orb_ui_and_live_session_endpoints(env, monkeypatch):
         tts_off = client.post("/voice/tts", json={"text": "Booked."}, headers=auth)
         assert tts_off.status_code == 200
         assert tts_off.json()["fallback"] == "speech_synthesis"
+        # The browser needs to know *why* it is falling back, or a missing key looks
+        # identical to an exhausted quota and a bad model name.
+        assert tts_off.json()["reason"] == "no_key"
 
         # Quit ends cleanly and DELETE cleans up session.
         turn_quit = client.post("/voice/turn", json={"session_id": sid, "text": "quite"}, headers=auth)
@@ -584,6 +587,32 @@ def test_voice_orb_ui_and_live_session_endpoints(env, monkeypatch):
         assert s_pub.status_code == 200
         sid2 = s_pub.json()["session_id"]
         assert voice_web.delete_session(sid2) is True
+
+
+def test_tts_fallback_reports_why_gemini_was_not_used(monkeypatch):
+    from agent import voice as agent_voice
+    from app import voice_web
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    no_key = voice_web.synthesize_tts_chunk("tts reason probe without a key")
+    assert no_key["audio_b64"] is None
+    assert no_key["fallback"] == "speech_synthesis"
+    assert no_key["reason"] == "no_key"
+
+    # A configured key whose every model fails must surface the model and status.
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-test")
+    monkeypatch.setattr(agent_voice, "_synthesize_gemini_wav", lambda text, key: None)
+    monkeypatch.setattr(agent_voice, "last_tts_failure", lambda: "gemini-3.8-flash-lite-tts:http_404")
+    failed = voice_web.synthesize_tts_chunk("tts reason probe failed model")
+    assert failed["audio_b64"] is None
+    assert failed["reason"] == "gemini-3.8-flash-lite-tts:http_404"
+
+    # Success carries audio and no reason.
+    monkeypatch.setattr(agent_voice, "_synthesize_gemini_wav", lambda text, key: b"RIFF" + b"\x00" * 40)
+    ok = voice_web.synthesize_tts_chunk("tts reason probe success")
+    assert ok["audio_b64"]
+    assert "reason" not in ok
 
 
 def test_groq_whisper_stt_priority_silence_and_gemini_fallback(monkeypatch):

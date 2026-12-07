@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import os
+import sys
 import threading
 import uuid
 from collections import OrderedDict
@@ -42,6 +43,21 @@ _GREETING_WAV_B64: str | None = None
 _TTS_CACHE_LOCK = threading.Lock()
 _TTS_CACHE: OrderedDict[str, tuple[str, str]] = OrderedDict()
 _TTS_CACHE_MAX = 64
+_NO_KEY_WARNED = False
+
+
+def _warn_missing_voice_key() -> None:
+    """Say once, on stderr, why the orb is about to use the browser's voice."""
+    global _NO_KEY_WARNED
+    if _NO_KEY_WARNED or "PYTEST_CURRENT_TEST" in os.environ:
+        return
+    _NO_KEY_WARNED = True
+    print(
+        "[voice] No GEMINI_API_KEY/GOOGLE_API_KEY: /voice will use the browser's speech "
+        "synthesis and recognition. Put the key in .env (or the host's env) for Gemini's voice.",
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 def _load_brain(user: str) -> tuple[Any, str]:
@@ -96,6 +112,8 @@ def create_session(*, principal: str | None = None) -> dict[str, Any]:
 
     has_whisper = bool(agent_voice._groq_key())
     has_gem = bool(agent_voice._gemini_key())
+    if not has_gem:
+        _warn_missing_voice_key()
     try:
         db.audit("voice.turn", trip_id=None, speaker="Agent", text=_GREETING)
     except Exception:
@@ -246,7 +264,7 @@ def synthesize_tts_chunk(text: str) -> dict[str, Any]:
 
     clean = str(text or "").strip()
     if not clean:
-        return {"audio_b64": None, "fallback": "speech_synthesis"}
+        return {"audio_b64": None, "fallback": "speech_synthesis", "reason": "empty_text"}
     with _TTS_CACHE_LOCK:
         cached = _TTS_CACHE.get(clean)
         if cached is not None:
@@ -258,10 +276,16 @@ def synthesize_tts_chunk(text: str) -> dict[str, Any]:
                 return {"audio_b64": _GREETING_WAV_B64, "mime": "audio/wav"}
     key = agent_voice._gemini_key()
     if not key:
-        return {"audio_b64": None, "fallback": "speech_synthesis"}
+        return {"audio_b64": None, "fallback": "speech_synthesis", "reason": "no_key"}
     wav = agent_voice._synthesize_gemini_wav(clean, key)
     if not wav:
-        return {"audio_b64": None, "fallback": "speech_synthesis"}
+        # no_key / rate_limited / http_404 / empty_audio, so the operator can tell
+        # an unconfigured server from an exhausted quota or a bad model name.
+        return {
+            "audio_b64": None,
+            "fallback": "speech_synthesis",
+            "reason": agent_voice.last_tts_failure() or "tts_failed",
+        }
     b64 = base64.b64encode(wav).decode("ascii")
     with _TTS_CACHE_LOCK:
         _TTS_CACHE[clean] = (b64, "audio/wav")

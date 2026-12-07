@@ -800,6 +800,6 @@ async def voice_tts(request: Request) -> JSONResponse:
     assert body is not None
     text = str(body.get("text") or "").strip()
     if not text:
-        return JSONResponse({"audio_b64": None, "fallback": "speech_synthesis"})
+        return JSONResponse({"audio_b64": None, "fallback": "speech_synthesis", "reason": "empty_text"})
     out = await asyncio.to_thread(voice_web.synthesize_tts_chunk, text)
     return JSONResponse(out)

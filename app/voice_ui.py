@@ -209,7 +209,10 @@ VOICE_HTML = r"""<!DOCTYPE html>
   let sessionId = null;
   let hasGeminiStt = false;
   let hasGeminiTts = false;
-  let preferWebSpeech = false;
+  // Gemini TTS is retried automatically: one transient 429/timeout used to pin the
+  // page to the browser voice for the rest of the session.
+  let ttsCooldownUntil = 0;
+  const TTS_COOLDOWN_MS = 60000;
   let lockedWebVoice = null;
 
   // Audio graph & capture state
@@ -641,6 +644,7 @@ VOICE_HTML = r"""<!DOCTYPE html>
         if (resp.ok) {
           const data = await resp.json();
           if (data && data.audio_b64) return data.audio_b64;
+          if (data && data.reason) console.warn("[voice] Gemini TTS unavailable:", data.reason);
         }
       } catch (_) {}
       if (attempt === 0) {
@@ -650,6 +654,15 @@ VOICE_HTML = r"""<!DOCTYPE html>
     return null;
   }
 
+  function ttsWebOnly() {
+    return !hasGeminiTts || Date.now() < ttsCooldownUntil;
+  }
+
+  function coolDownTts(reason) {
+    ttsCooldownUntil = Date.now() + TTS_COOLDOWN_MS;
+    console.warn("[voice] Gemini TTS paused for", TTS_COOLDOWN_MS / 1000, "s:", reason || "tts_failed");
+  }
+
   async function speakChunks(chunks, isApproval, preloadedB64 = null) {
     if (!active || !chunks || !chunks.length) return;
     stopPlayback();
@@ -657,8 +670,8 @@ VOICE_HTML = r"""<!DOCTYPE html>
     setOrbState("speaking");
     if (isApproval) playConfirmationChime();
 
-    if (!hasGeminiTts || preferWebSpeech) {
-      console.log("[voice] speakChunks: using web speech (hasGeminiTts:", hasGeminiTts, "preferWebSpeech:", preferWebSpeech, ")");
+    if (ttsWebOnly()) {
+      console.log("[voice] speakChunks: using web speech (hasGeminiTts:", hasGeminiTts, ")");
       for (const ch of chunks) {
         if (!active || myEpoch !== playbackEpoch) break;
         await speakWebSpeech(ch, myEpoch);
@@ -673,7 +686,7 @@ VOICE_HTML = r"""<!DOCTYPE html>
         await playAudioB64(preloadedB64, myEpoch);
       } catch (err) {
         console.warn("[voice] preloaded greeting failed, using web speech:", err);
-        preferWebSpeech = true;
+        coolDownTts("greeting_audio_failed");
         for (const ch of chunks) {
           if (!active || myEpoch !== playbackEpoch) break;
           await speakWebSpeech(ch, myEpoch);
@@ -688,19 +701,19 @@ VOICE_HTML = r"""<!DOCTYPE html>
     // Sequential TTS fetch avoids Gemini rate-limit 429 bursts and prevents mid-turn voice switching.
     for (let i = 0; i < chunks.length; i++) {
       if (!active || myEpoch !== playbackEpoch) break;
-      const b64 = preferWebSpeech ? null : await fetchTtsChunk(chunks[i], myEpoch);
+      const b64 = ttsWebOnly() ? null : await fetchTtsChunk(chunks[i], myEpoch);
       if (!active || myEpoch !== playbackEpoch) break;
       if (b64) {
         try {
           await playAudioB64(b64, myEpoch);
         } catch (err) {
           console.warn("[voice] TTS audio failed, using web speech:", err);
-          preferWebSpeech = true;
+          coolDownTts("playback_failed");
           await speakWebSpeech(chunks[i], myEpoch);
         }
       } else {
-        // Lock fallback voice consistently so gender/timbre does not flip back and forth.
-        preferWebSpeech = true;
+        // Keep one timbre for the rest of this turn, then retry Gemini after the cooldown.
+        coolDownTts("no_audio");
         await speakWebSpeech(chunks[i], myEpoch);
       }
     }
@@ -886,7 +899,7 @@ VOICE_HTML = r"""<!DOCTYPE html>
     active = true;
     muted = false;
     pendingApproval = false;
-    preferWebSpeech = false;
+    ttsCooldownUntil = 0;
     muteBtn.classList.remove("muted");
     startWrap.classList.add("hidden");
     controls.classList.remove("hidden");

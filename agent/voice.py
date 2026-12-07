@@ -43,6 +43,14 @@ _STT_VOCAB_PROMPT = (
 _EXHAUSTED_TTS_MODELS: set[str] = set()
 _TTS_MODEL_COOLDOWN_UNTIL: dict[str, float] = {}
 _TTS_MODEL_COOLDOWN_SECONDS = 20.0
+# Why the last neural TTS attempt produced no audio, so /voice/tts can tell the
+# browser whether Gemini is unconfigured, rate-limited, or gone (bad model name).
+_TTS_LAST_FAILURE: str | None = None
+
+
+def last_tts_failure() -> str | None:
+    """Reason string for the most recent failed `_synthesize_gemini_wav` call."""
+    return _TTS_LAST_FAILURE
 
 
 def _gemini_key() -> str | None:
@@ -204,6 +212,8 @@ def _play_wav_windows(
 
 
 def _synthesize_gemini_wav(text: str, api_key: str) -> bytes | None:
+    global _TTS_LAST_FAILURE
+    _TTS_LAST_FAILURE = None
     voice_name = os.environ.get("TRIP_TTS_VOICE", "Kore")
     payload = {
         "contents": [{"parts": [{"text": text}]}],
@@ -214,30 +224,37 @@ def _synthesize_gemini_wav(text: str, api_key: str) -> bytes | None:
     }
     headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
     now = time.monotonic()
+    attempted = 0
     for model in _TTS_MODELS:
         if model in _EXHAUSTED_TTS_MODELS:
             continue
         if now < _TTS_MODEL_COOLDOWN_UNTIL.get(model, 0.0):
             continue
+        attempted += 1
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         try:
             # Short timeout: a TTS call that has not answered in a few seconds is
             # already useless to an interactive voice turn, so fail over to the next
             # model rather than making the traveler wait out a 12s stall.
             resp = httpx.post(url, headers=headers, json=payload, timeout=8.0)
-        except Exception:
+        except Exception as exc:
+            _TTS_LAST_FAILURE = f"{model}:network_{type(exc).__name__}"
             _TTS_MODEL_COOLDOWN_UNTIL[model] = time.monotonic() + _TTS_MODEL_COOLDOWN_SECONDS
             continue
         if resp.status_code in (400, 404):
             _EXHAUSTED_TTS_MODELS.add(model)
+            _TTS_LAST_FAILURE = f"{model}:http_{resp.status_code}"
             continue
         if resp.status_code == 429:
+            _TTS_LAST_FAILURE = f"{model}:rate_limited"
             _TTS_MODEL_COOLDOWN_UNTIL[model] = time.monotonic() + _TTS_MODEL_COOLDOWN_SECONDS
             continue
         if resp.status_code >= 500:
+            _TTS_LAST_FAILURE = f"{model}:http_{resp.status_code}"
             _TTS_MODEL_COOLDOWN_UNTIL[model] = time.monotonic() + 5.0
             continue
         if resp.status_code >= 400:
+            _TTS_LAST_FAILURE = f"{model}:http_{resp.status_code}"
             continue
         candidates = resp.json().get("candidates") or []
         parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
@@ -249,7 +266,10 @@ def _synthesize_gemini_wav(text: str, api_key: str) -> bytes | None:
                 wav = _ensure_wav(raw, str(inline.get("mimeType") or "audio/wav"))
                 if wav[:4] == b"RIFF":
                     return wav
+        _TTS_LAST_FAILURE = f"{model}:empty_audio"
         _TTS_MODEL_COOLDOWN_UNTIL[model] = time.monotonic() + 5.0
+    if _TTS_LAST_FAILURE is None and attempted == 0:
+        _TTS_LAST_FAILURE = "all_models_cooling_down"
     return None
 
 
