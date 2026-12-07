@@ -178,7 +178,8 @@ def _statement(payload: dict[str, Any]) -> str:
         f"Budget {format_inr_short(money['initial_budget_paise'])}. "
         f"Live bookings hold {format_inr_short(money['committed_paise'])}, "
         f"cancellation fees cost {format_inr_short(money['penalties_paise'])}, "
-        f"refunds returned {format_inr_short(money['refunds_settled_paise'])}, "
+        f"refunds returned so far total {format_inr_short(money['refunds_settled_paise'])} "
+        f"across all changes (cumulative, not a balance), "
         f"and {format_inr_short(money['unallocated_paise'])} is unallocated. "
         f"{format_inr_short(money['spent_paise'])} spent plus "
         f"{format_inr_short(money['unallocated_paise'])} unallocated equals "
@@ -236,12 +237,36 @@ def verify(payload: dict[str, Any], signature_b64: str, public_key_pem: str | No
     digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
     try:
         public_key = serialization.load_pem_public_key(pem.encode("utf-8"))
+        # Only this server's own signing key is trusted. Without this check a
+        # caller can hand over a rogue key and self-signed payload and be told
+        # the forged certificate is valid.
+        trusted_key = True
+        server_path = _public_key_path()
+        if server_path.exists():
+            server_key = serialization.load_pem_public_key(server_path.read_text(encoding="utf-8").encode("utf-8"))
+            trusted_key = public_key.public_bytes(
+                serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+            ) == server_key.public_bytes(
+                serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+            )
+        if not trusted_key:
+            return {
+                "valid": False,
+                "trusted_key": False,
+                "reason": "that public key is not this server's trusted signing key",
+                "digest_sha256": digest,
+            }
         public_key.verify(base64.b64decode(signature_b64), body.encode("utf-8"), padding.PKCS1v15(), hashes.SHA256())
     except InvalidSignature:
         return {"valid": False, "reason": "signature does not match the payload", "digest_sha256": digest}
     except Exception as exc:  # malformed key or signature
         return {"valid": False, "reason": f"could not verify: {exc}", "digest_sha256": digest}
-    return {"valid": True, "digest_sha256": digest, "certificate_id": payload.get("certificate_id")}
+    return {
+        "valid": True,
+        "trusted_key": True,
+        "digest_sha256": digest,
+        "certificate_id": payload.get("certificate_id"),
+    }
 
 
 def write_to_disk(conn: sqlite3.Connection, trip_id: str, directory: Path | None = None) -> Path:

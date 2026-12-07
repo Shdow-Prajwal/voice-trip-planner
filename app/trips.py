@@ -10,7 +10,7 @@ from datetime import date, datetime
 from typing import Any
 
 from . import db, ledger
-from .errors import Conflict, InvalidInput, NotFound, OverBudget
+from .errors import Conflict, InvalidInput, NotApproved, NotFound, OverBudget
 from .inventory import CODE_TO_CITY, city_code, parse_date
 from .money import format_inr_short
 
@@ -111,6 +111,9 @@ def get_row(conn: sqlite3.Connection, trip_id: str) -> sqlite3.Row:
 
 
 def get_trip(conn: sqlite3.Connection, trip_id: str) -> dict[str, Any]:
+    # Read paths report the real lifecycle state: planning -> booked as soon as
+    # anything is held or confirmed, back to planning when all are cancelled.
+    refresh_status(conn, trip_id)
     row = get_row(conn, trip_id)
     money = ledger.describe(conn, trip_id)
     prefs = json.loads(row["preferences"] or "{}")
@@ -187,11 +190,29 @@ def update_budget(conn: sqlite3.Connection, *, trip_id: str, new_budget_paise: i
     }
 
 
-def set_voice_pin(conn: sqlite3.Connection, trip_id: str, pin: str) -> dict[str, Any]:
-    """Enable or update a spoken voice PIN required before moving money."""
+def set_voice_pin(
+    conn: sqlite3.Connection,
+    trip_id: str,
+    pin: str,
+    *,
+    current_pin: str | None = None,
+) -> dict[str, Any]:
+    """Enable or update a spoken voice PIN required before moving money.
+
+    Replacing an existing PIN requires the current one: otherwise any caller who
+    can reach this tool can silently take over a traveler's PIN, which defeats
+    the whole gate.
+    """
     row = get_row(conn, trip_id)
     cleaned = _validate_pin(pin)
     prefs = json.loads(row["preferences"] or "{}")
+    if prefs.get("voice_pin_hash") and not verify_voice_pin(conn, trip_id, current_pin):
+        raise NotApproved(
+            "this trip already has a voice PIN; changing it requires the current PIN",
+            hint="ask the traveler for their existing PIN and pass it as current_pin",
+            requires_pin=True,
+            trip_id=trip_id,
+        )
     prefs["voice_pin_hash"] = _hash_pin(trip_id, cleaned)
     conn.execute("UPDATE trips SET preferences = ? WHERE id = ?", (json.dumps(prefs), trip_id))
     db.audit("trip.voice_pin_set", trip_id=trip_id)

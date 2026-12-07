@@ -26,7 +26,15 @@ import time
 from typing import Any
 
 from . import bookings, config, db, inventory, saga, trips, trust_voice
-from .errors import InvalidInput, NotApproved, NotFound, ToolError
+from .errors import (
+    AlreadyFinal,
+    HoldExpired,
+    InvalidInput,
+    InvalidState,
+    NotApproved,
+    NotFound,
+    ToolError,
+)
 from .money import format_inr_short
 
 # action -> (kind, target is a booking, a quote, or a staged plan)
@@ -50,6 +58,10 @@ _ENTITY_STOPWORDS = {"the", "and", "for", "with", "hotel", "inn", "resort", "gra
 # the configured window even if a correct PIN is later supplied.
 _ATTEMPT_LOCK = threading.Lock()
 _FAILED_ATTEMPTS: dict[str, list[float]] = {}
+# A mismatched spoken readback is tracked separately: it may not burn the trip's
+# money actions (a traveller fumbling one sentence must not freeze the budget for
+# five minutes), but repeated guesses still void that specific approval.
+_ECHO_FAILURES: dict[str, list[float]] = {}
 _REQUEST_TIMES: dict[str, list[float]] = {}
 _MAX_TRACKED_TRIPS = 4096
 
@@ -77,6 +89,11 @@ def _lockout_remaining(trip_id: str) -> int:
         return max(1, int(window - (now - stamps[0])))
 
 
+def lockout_remaining(trip_id: str) -> int:
+    """Seconds left on the trip's money lockout (0 when not locked)."""
+    return _lockout_remaining(trip_id)
+
+
 def _record_failure(trip_id: str) -> None:
     now = time.monotonic()
     window = float(config.APPROVAL_LOCKOUT_SECONDS)
@@ -90,6 +107,18 @@ def _record_failure(trip_id: str) -> None:
 def _clear_failures(trip_id: str) -> None:
     with _ATTEMPT_LOCK:
         _FAILED_ATTEMPTS.pop(trip_id, None)
+        _ECHO_FAILURES.pop(trip_id, None)
+
+
+def _record_echo_failure(trip_id: str) -> int:
+    now = time.monotonic()
+    window = float(config.APPROVAL_LOCKOUT_SECONDS)
+    with _ATTEMPT_LOCK:
+        _evict_if_needed(_ECHO_FAILURES, trip_id)
+        stamps = _within_window(_ECHO_FAILURES.get(trip_id, []), now, window)
+        stamps.append(now)
+        _ECHO_FAILURES[trip_id] = stamps
+        return len(stamps)
 
 
 def _request_throttle_remaining(trip_id: str) -> int:
@@ -298,6 +327,26 @@ def request(
                 f"{action} needs a {kind}, but that booking is a {row['kind']}",
                 booking_id=target_id,
             )
+        status = trust_voice._effective_status(row)
+        if action.startswith("confirm_") and status == "confirmed":
+            raise InvalidState(
+                f"that {kind} is already confirmed; there is nothing left to approve",
+                hint="hold a different option if you want to book something else",
+                booking_id=target_id,
+                status=status,
+            )
+        if action.startswith("cancel_") and status == "cancelled":
+            raise AlreadyFinal(
+                f"that {kind} is already cancelled; there is nothing left to approve",
+                booking_id=target_id,
+                status=status,
+            )
+        if action.startswith("cancel_") and status == "expired":
+            raise HoldExpired(
+                f"that hold already expired; there is nothing left to cancel and no money moved",
+                booking_id=target_id,
+                status=status,
+            )
         procl_stamp = row["start_at"]
         if row["kind"] == "flight":
             procl_flight_code = row["item_id"]
@@ -351,6 +400,14 @@ def request(
         if action.startswith("change_"):
             old = bookings.find_active(conn, trip_id, kind)
             if old is not None:
+                if str(old["item_id"]) == str(q_item.get("item_id")):
+                    raise InvalidInput(
+                        f"that is the same {kind} you already have ({old['title']}); "
+                        "a no-op swap is refused and no fee is charged",
+                        hint=f"pick a different {kind} from the search results",
+                        kind=kind,
+                        item_id=old["item_id"],
+                    )
                 old_price = int(old["price_paise"])
                 penalty_for_spec = bookings.penalty_for(kind, old_price) if old["status"] == "confirmed" else 0
                 refund = old_price - penalty_for_spec
@@ -565,9 +622,20 @@ def require(
                 requires_procl=requires_procl,
             )
         except ToolError:
-            # A mismatched echo is a guess at the spoken secret; count it just
-            # like a wrong PIN so repeated attempts cannot be ground out.
-            _record_failure(trip_id)
+            # Repeated readback guesses void this approval without locking the
+            # trip: the traveller can still act after asking for a fresh phrase.
+            attempts = _record_echo_failure(trip_id)
+            if attempts >= config.APPROVAL_MAX_FAILURES:
+                conn.execute(
+                    "UPDATE approvals SET consumed_at = ? WHERE id = ?", (db.utcnow(), token)
+                )
+                raise NotApproved(
+                    "too many mismatched spoken readbacks; that approval is void and no money moved",
+                    hint="say the exact amount and destination again, then request a fresh approval",
+                    attempts=attempts,
+                    action=action,
+                    target_id=target_id,
+                )
             raise
 
     conn.execute("UPDATE approvals SET consumed_at = ? WHERE id = ?", (db.utcnow(), token))

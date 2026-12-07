@@ -128,6 +128,9 @@ XRAY_ENABLED = _env_flag("TRIP_XRAY_ENABLED", default=True)
 # Destructive demo reset. Off unless an operator explicitly opts in, so a
 # public MCP deployment cannot be wiped by any anonymous caller.
 ALLOW_DEMO_RESET = _env_flag("TRIP_ALLOW_DEMO_RESET", default=False)
+# The X-Ray dashboard is scoped to the caller's own trips. An operator running a
+# single-tenant demo can opt back into the global view explicitly.
+XRAY_GLOBAL = _env_flag("TRIP_XRAY_GLOBAL", default=False)
 
 _raw_tokens = os.environ.get("TRIP_API_TOKENS")
 if _raw_tokens is None and _env_flag("TRIP_ALLOW_DEV_TOKEN", default=False):

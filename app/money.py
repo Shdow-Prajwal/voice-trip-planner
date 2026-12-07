@@ -35,6 +35,24 @@ def rupees_to_paise(value: int | str | Decimal) -> int:
     text = re.sub(r"\s*(?:rs\.?|inr)$", "", text, flags=re.IGNORECASE).strip()
     if not text:
         raise MoneyError("empty amount")
+    # Spoken shorthand: "75k", "1.5 lakh", "2 crore". A traveller says these out
+    # loud constantly, so refusing them is a parsing bug, not a safety feature.
+    shorthand = re.fullmatch(
+        r"([0-9]+(?:\.[0-9]+)?)\s*(k|thousand|thousands|lakh|lakhs|lac|lacs|crore|crores|cr)",
+        text.lower(),
+    )
+    if shorthand:
+        unit = shorthand.group(2)
+        multiplier = 1_000 if unit in ("k", "thousand", "thousands") else (
+            10_000_000 if unit in ("crore", "crores", "cr") else 100_000
+        )
+        amount = Decimal(shorthand.group(1)) * multiplier
+        scaled = amount * PAISE_PER_RUPEE
+        if scaled != scaled.to_integral_value():
+            raise MoneyError(f"{value!r} has sub-paise precision; amounts must be exact to 0.01")
+        if amount <= 0:
+            raise MoneyError("amount must be positive")
+        return int(scaled)
     try:
         amount = Decimal(text)
     except InvalidOperation as exc:

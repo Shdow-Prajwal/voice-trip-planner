@@ -352,6 +352,8 @@ def test_mcp_prompts_resources_html_portal_and_pin_redaction(env, monkeypatch):
         bad_pin = _rpc(client, "tools/call", {"name": "confirm_flight", "arguments": {"trip_id": tid, "booking_id": held["booking_id"], "approval_token": apr["approval_token"], "voice_pin": "9999"}}).json()["result"]
         assert bad_pin["isError"] is True
 
+        # The dashboard is scoped to a viewer, so acquire the viewer cookie first.
+        assert client.get("/xray?token=dev-token").status_code == 200
         snap = client.get("/xray/state").json()
         assert len(snap["mcp_feed"]) >= 4
         raw_snap = json.dumps(snap)

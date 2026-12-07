@@ -129,8 +129,13 @@ def test_stateless_search_flexible_create_trip_and_reset_demo_data(env, monkeypa
         trip_id = created["structuredContent"]["trip_id"]
         assert created["structuredContent"]["budget_defaulted"] is True
 
-        # Open /money/{trip_id} without auth works in public mode too
-        assert client.get(f"/money/{trip_id}").status_code == 200
+        # /money is never anonymous: it names the caller so the answer can be
+        # scoped to that caller's own trip instead of exposing everyone's.
+        assert client.get(f"/money/{trip_id}").status_code == 401
+        own = client.get(f"/money/{trip_id}", headers={"x-principal": "Asha"})
+        assert own.status_code == 200
+        stranger = client.get(f"/money/{trip_id}", headers={"x-principal": "Bob"})
+        assert stranger.status_code == 403
 
         # 3. reset_demo_data clears state cleanly in public mode
         reset = _rpc(

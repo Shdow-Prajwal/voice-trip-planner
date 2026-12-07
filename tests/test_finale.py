@@ -151,7 +151,11 @@ def test_finale_replay(env):
     assert bad["valid"] is False
 
     exported = _call("export_certificate", trip_id=trip_id)
-    assert exported["delivery"] == "file"
+    # The signed document travels with the answer; a server-only path is useless
+    # to a remote MCP client.
+    assert exported["delivery"] == "inline"
+    assert exported["certificate"]["signature_b64"] == cert["signature_b64"]
+    assert exported["verified_locally"] is True
     assert "no email" in exported["spoken"].lower()
 
     with db.transaction() as conn:

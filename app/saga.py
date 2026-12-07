@@ -66,6 +66,16 @@ def change(
         )
 
     new_item = inventory.resolve_quote(conn, trip_id, quote_id, kind)
+    if str(new_item.get("item_id")) == str(old["item_id"]):
+        # Cancelling and rebooking the identical item only burns a fee. Refuse it
+        # before any money moves; the ghost-swap is the bug, not the saga.
+        raise InvalidInput(
+            f"that is the same {kind} you already have ({old['title']}); "
+            "no change was made and no fee was charged",
+            hint=f"search again and pick a different {kind}",
+            kind=kind,
+            item_id=old["item_id"],
+        )
     new_price = int(new_item["price_paise"])
     old_price = int(old["price_paise"])
     old_view = json.loads(old["details"] or "{}")

@@ -82,12 +82,24 @@ def _recent_wire() -> list[dict[str, Any]]:
         return list(reversed(_MCP_WIRE))
 
 
-def _list_trips(conn: sqlite3.Connection, limit: int = 20) -> list[dict[str, Any]]:
-    rows = conn.execute(
-        "SELECT id, user_id, origin, destination, start_date, end_date, nights, "
-        "budget_paise, status, created_at FROM trips ORDER BY rowid DESC LIMIT ?",
-        (limit,),
-    ).fetchall()
+def _list_trips(
+    conn: sqlite3.Connection, limit: int = 20, principal: str | None = None
+) -> list[dict[str, Any]]:
+    if principal is None:
+        rows = conn.execute(
+            "SELECT id, user_id, origin, destination, start_date, end_date, nights, "
+            "budget_paise, status, created_at FROM trips ORDER BY rowid DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    else:
+        # A viewer sees only their own trips; the public dashboard used to list
+        # every traveller's trip, budget and transcript.
+        rows = conn.execute(
+            "SELECT id, user_id, origin, destination, start_date, end_date, nights, "
+            "budget_paise, status, created_at FROM trips WHERE user_id = ? "
+            "ORDER BY rowid DESC LIMIT ?",
+            (principal, limit),
+        ).fetchall()
     return [
         {
             "trip_id": row["id"],
@@ -148,8 +160,29 @@ def _latest_certificate(conn: sqlite3.Connection, trip_id: str) -> dict[str, Any
     }
 
 
-def _recent_audit(conn: sqlite3.Connection, trip_id: str | None, limit: int = 25) -> list[dict[str, Any]]:
-    if trip_id:
+def _recent_audit(
+    conn: sqlite3.Connection,
+    trip_id: str | None,
+    limit: int = 25,
+    owned_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    if owned_ids is not None:
+        ids = sorted(owned_ids)
+        if not ids:
+            rows = conn.execute(
+                "SELECT id, at, trip_id, event, detail FROM audit_log "
+                "WHERE trip_id IS NULL ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        else:
+            placeholders = ",".join("?" for _ in ids)
+            rows = conn.execute(
+                "SELECT id, at, trip_id, event, detail FROM audit_log "
+                f"WHERE trip_id IS NULL OR trip_id IN ({placeholders}) "
+                "ORDER BY id DESC LIMIT ?",
+                (*ids, limit),
+            ).fetchall()
+    elif trip_id:
         rows = conn.execute(
             "SELECT id, at, trip_id, event, detail FROM audit_log "
             "WHERE trip_id = ? OR trip_id IS NULL ORDER BY id DESC LIMIT ?",
@@ -178,16 +211,27 @@ def _recent_audit(conn: sqlite3.Connection, trip_id: str | None, limit: int = 25
     return out
 
 
-def snapshot(trip_id: str | None = None) -> dict[str, Any]:
-    """Build a complete read-only state snapshot for `/xray/state`."""
+def snapshot(trip_id: str | None = None, principal: str | None = None) -> dict[str, Any]:
+    """Build a complete read-only state snapshot for `/xray/state`.
+
+    With a `principal`, the snapshot contains only that traveller's trips,
+    audit rows, transcript and wire feed. `principal=None` is the operator view
+    used by local tools and tests; the HTTP layer never reaches it without an
+    identity unless TRIP_XRAY_GLOBAL=1.
+    """
     db.ensure_schema()
     conn = db.get_conn()
-    all_trips = _list_trips(conn)
+    scoped = principal is not None and not config.XRAY_GLOBAL
+    all_trips = _list_trips(conn, principal=principal if scoped else None)
+    owned_ids = {t["trip_id"] for t in all_trips} if scoped else None
     global_verification = db.verify_ledger(conn)
 
-    selected_id = trip_id if trip_id and any(t["trip_id"] == trip_id for t in all_trips) else None
+    selected_id = None
+    if trip_id and (owned_ids is None or trip_id in owned_ids):
+        selected_id = trip_id
     if selected_id is None and all_trips:
         selected_id = all_trips[0]["trip_id"]
+    requested_but_hidden = trip_id if (trip_id and selected_id != trip_id) else None
 
     active: dict[str, Any] | None = None
     if selected_id is not None:
@@ -210,9 +254,17 @@ def snapshot(trip_id: str | None = None) -> dict[str, Any]:
             "certificate": _latest_certificate(conn, selected_id),
         }
 
-    rejected = list(reversed(audit_persist.read(limit=25)))
-    audit_events = _recent_audit(conn, selected_id)
-    all_audit = _recent_audit(conn, selected_id, limit=50)
+    def _rejected_trip_id(row: dict[str, Any]) -> str | None:
+        # The JSONL record carries the trip id inside `arguments` (plus the
+        # caller's principal), not as a top-level field.
+        return row.get("trip_id") or (row.get("arguments") or {}).get("trip_id")
+
+    rejected = [
+        row for row in reversed(audit_persist.read(limit=25))
+        if owned_ids is None or _rejected_trip_id(row) in owned_ids
+    ]
+    audit_events = _recent_audit(conn, selected_id, owned_ids=owned_ids)
+    all_audit = _recent_audit(conn, selected_id, limit=50, owned_ids=owned_ids)
     transcript = [
         {
             "id": ev["id"],
@@ -228,8 +280,14 @@ def snapshot(trip_id: str | None = None) -> dict[str, Any]:
         for ev in all_audit
         if ev["event"] == "disruption.detected"
     ][:5]
+    feed = [
+        row for row in _recent_wire()
+        if owned_ids is None or row.get("trip_id") in owned_ids
+    ]
     return {
         "selected_trip_id": selected_id,
+        "requested_trip_id_hidden": requested_but_hidden,
+        "viewer": principal if scoped else None,
         "public_mcp": config.PUBLIC_MCP,
         "auth_required": config.is_auth_required(),
         "trips": all_trips,
@@ -239,7 +297,7 @@ def snapshot(trip_id: str | None = None) -> dict[str, Any]:
         "audit_events": audit_events,
         "transcript": transcript,
         "disruptions": disruptions,
-        "mcp_feed": _recent_wire(),
+        "mcp_feed": feed,
     }
 
 

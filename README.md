@@ -157,7 +157,11 @@ the numbers without speaking. `/health` is public. With auth enabled, `/mcp`, `/
 `/money`, `/xray/state`, `/xray/stream`, and `/voice/*` require a bearer token; opening
 `/voice?token=<bearer>` or `/xray?token=<bearer>` exchanges it for a signed HttpOnly
 cookie so the page itself can call its JSON endpoints. Set `TRIP_PUBLIC_MCP=1` for open
-public cloud hosting.
+public cloud hosting: the MCP tools stay open, while `/money`, `/xray/state` and
+`/xray/stream` still require a caller identity (page cookie, bearer token, or
+`x-principal`) and only ever return that caller's trips. `TRIP_XRAY_GLOBAL=1` restores
+the single-tenant all-trips dashboard for a private demo. The PIN, PROCL and
+certificate-trust rules are written up in [`docs/security.md`](docs/security.md).
 
 ## What "committed" means here
 

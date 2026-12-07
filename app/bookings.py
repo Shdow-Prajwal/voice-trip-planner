@@ -317,6 +317,7 @@ def cancel(
 
     price = int(row["price_paise"])
     kind = row["kind"]
+    was_held = row["status"] == "held"
     refunded = 0
     penalty = 0
 
@@ -394,7 +395,15 @@ def cancel(
     view["refund_status"] = refund_row["status"] if refund_row else "none"
     headroom = ledger.headroom(conn, trip_id)
     pending = view["refund_status"] == "pending"
-    if penalty:
+    if was_held:
+        # Nothing was ever charged, so "₹0 refunded in full" is both wrong and
+        # alarming; what actually happened is that the hold was released.
+        body = (
+            f"Released the hold on {view['title']}. Nothing was charged, so the "
+            f"{format_inr_short(price)} is spendable again. "
+            f"Unallocated budget is {format_inr_short(headroom)}."
+        )
+    elif penalty:
         body = (
             f"Cancelled {view['title']}. "
             + (f"{format_inr_short(refunded)} is refunded, " if not pending
@@ -433,6 +442,12 @@ def settle_refund(conn: sqlite3.Connection, *, trip_id: str, refund_id: str) -> 
     if row["status"] == "settled":
         raise AlreadyFinal(
             "that refund has already settled; settling it again would invent money",
+            hint=(
+                "this deployment settles refunds immediately, so settle_refund has nothing "
+                "to do; the money is already back in the budget"
+                if config.SETTLE_REFUNDS_IMMEDIATELY
+                else "a settled refund cannot be settled twice"
+            ),
             refund_id=refund_id,
             settled_at=row["settled_at"],
         )

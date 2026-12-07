@@ -123,6 +123,10 @@ def _extract_pin(utterance: str, *, allow_bare_alnum: bool = False) -> str | Non
 
 def parse_budget(text: str) -> int | None:
     lower = text.lower()
+    # Speech recognisers and humans both write "40 000" with a space. Treat the
+    # space as a thousands separator, or the regex stops at "40" and the trip
+    # is created with a ₹40 budget.
+    lower = re.sub(r"(?<=\d)[\s\u00a0]+(?=\d{3}\b)", "", lower)
     scrubbed = _DATE_OR_NIGHT_NOISE.sub(" ", lower)
 
     explicit = re.search(
@@ -177,28 +181,36 @@ def parse_nights(text: str) -> int | None:
 
 
 def parse_start(text: str, today: date) -> date:
-    match = re.search(r"(" + "|".join(MONTHS) + r")\s+(\d{1,2})", text.lower())
+    months = "|".join(MONTHS)
+    lower = text.lower()
+    # "December 15" and "15th of December" are the same date to a traveller.
+    match = re.search(rf"({months})\s+(\d{{1,2}})", lower)
     if match:
         month = MONTHS[match.group(1)]
         day = int(match.group(2))
-        try:
-            candidate = date(today.year, month, day)
-        except ValueError:
-            if month == 2 and day == 29:
-                for offset in range(1, 5):
-                    try:
-                        return date(today.year + offset, 2, 29)
-                    except ValueError:
-                        continue
+    else:
+        day_first = re.search(rf"(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?({months})", lower)
+        if not day_first:
             return today + timedelta(days=30)
-        if candidate >= today:
-            return candidate
-        for offset in range(1, 5):
-            try:
-                return date(today.year + offset, month, day)
-            except ValueError:
-                continue
+        day = int(day_first.group(1))
+        month = MONTHS[day_first.group(2)]
+    try:
+        candidate = date(today.year, month, day)
+    except ValueError:
+        if month == 2 and day == 29:
+            for offset in range(1, 5):
+                try:
+                    return date(today.year + offset, 2, 29)
+                except ValueError:
+                    continue
         return today + timedelta(days=30)
+    if candidate >= today:
+        return candidate
+    for offset in range(1, 5):
+        try:
+            return date(today.year + offset, month, day)
+        except ValueError:
+            continue
     return today + timedelta(days=30)
 
 

@@ -65,8 +65,21 @@ def _denied(message: str, *, status: int = 401) -> JSONResponse:
 
 def _principal_from(request: Request) -> tuple[str | None, JSONResponse | None]:
     if not config.is_auth_required():
+        # Public mode still honours a real identity when one is presented: a
+        # verified bearer token (judge), an explicit x-principal, or the signed
+        # viewer cookie minted by /voice or /xray. Anonymous callers stay
+        # unowned, which is what tools without x-principal have always done.
         explicit = request.headers.get("x-principal")
-        return (explicit if explicit else None), None
+        if explicit:
+            return explicit, None
+        header = request.headers.get("authorization") or ""
+        scheme, _, token = header.partition(" ")
+        if scheme.lower() == "bearer" and token.strip():
+            principal = config.API_TOKENS.get(token.strip())
+            if principal is None:
+                return None, _denied("unknown bearer token")
+            return principal, None
+        return _ui_cookie_principal(request), None
     header = request.headers.get("authorization") or ""
     scheme, _, token = header.partition(" ")
     if scheme.lower() != "bearer" or not token.strip():
@@ -163,7 +176,14 @@ def _page_principal(request: Request) -> str | None:
         return None
     if not config.is_auth_required():
         explicit = request.headers.get("x-principal")
-        return explicit if explicit else _ui_cookie_principal(request)
+        if explicit:
+            return explicit
+        # A `?token=` capability link is how a judge opens the dashboard in
+        # public mode too; it mints the same signed cookie as a bearer token.
+        token = (request.query_params.get("token") or "").strip()
+        if token:
+            return config.API_TOKENS.get(token)
+        return _ui_cookie_principal(request)
     token = (request.query_params.get("token") or "").strip()
     if token:
         return config.API_TOKENS.get(token)
@@ -189,8 +209,38 @@ def _voice_principal(request: Request) -> tuple[str | None, JSONResponse | None]
 def _require_ui_principal(request: Request) -> tuple[str | None, JSONResponse | None]:
     """Judge endpoints: open only in PUBLIC_MCP mode."""
     if not config.is_auth_required():
-        return _principal_from(request)
+        principal, denial = _principal_from(request)
+        if principal is not None or denial is not None:
+            return principal, denial
+        # `?token=<bearer>` is the capability link the dashboard uses; accept it
+        # on the JSON endpoints too, not just on the HTML page.
+        token = (request.query_params.get("token") or "").strip()
+        if token:
+            principal = config.API_TOKENS.get(token)
+            if principal is None:
+                return None, _denied("unknown bearer token")
+            return principal, None
+        return None, None
     return _ui_principal(request)
+
+
+def _scoped_viewer(request: Request) -> tuple[str | None, JSONResponse | None]:
+    """Identity for data-bearing views; never anonymous.
+
+    /xray/state and /money/{trip_id} used to answer anyone with everyone's data.
+    A viewer must prove who they are (page cookie, bearer token, x-principal) so
+    the answer can be scoped to their own trips.
+    """
+    principal, denial = _require_ui_principal(request)
+    if denial:
+        return None, denial
+    if principal is None:
+        return None, _denied(
+            "an identity is required to read trip data; open /xray (or /voice) first, "
+            "or send x-principal",
+            status=401,
+        )
+    return principal, None
 
 
 class _BodyLimitMiddleware:
@@ -371,10 +421,33 @@ def mcp_delete_endpoint(request: Request) -> JSONResponse:
     denial = _check_origin(request)
     if denial:
         return denial
-    _, denial = _principal_from(request)
+    principal, denial = _principal_from(request)
     if denial:
         return denial
+    session_id = (request.headers.get("mcp-session-id") or "").strip()
+    if session_id:
+        with _MCP_SESSIONS_LOCK:
+            owner = _MCP_SESSIONS.pop(session_id, None)
+        if owner is not None and owner != principal:
+            return JSONResponse(
+                {"error": "that MCP session belongs to a different caller"}, status_code=403
+            )
     return JSONResponse({"ok": True})
+
+
+# MCP session ids are issued by initialize and bound to the caller's principal.
+# Without this, a session id was decorative: any caller could present any id and
+# nothing was scoped by it.
+_MCP_SESSIONS: dict[str, str | None] = {}
+_MCP_SESSIONS_LOCK = threading.Lock()
+_MCP_SESSION_LIMIT = 4096
+
+
+def _remember_mcp_session(session_id: str, principal: str | None) -> None:
+    with _MCP_SESSIONS_LOCK:
+        if len(_MCP_SESSIONS) >= _MCP_SESSION_LIMIT:
+            _MCP_SESSIONS.pop(next(iter(_MCP_SESSIONS)), None)
+        _MCP_SESSIONS[session_id] = principal
 
 
 @app.post("/mcp", response_model=None)
@@ -392,10 +465,24 @@ async def mcp_endpoint(request: Request) -> JSONResponse | StreamingResponse | R
             {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}},
             status_code=400,
         )
+    presented = (request.headers.get("mcp-session-id") or "").strip()
+    if presented:
+        with _MCP_SESSIONS_LOCK:
+            known = presented in _MCP_SESSIONS
+            owner = _MCP_SESSIONS.get(presented)
+        if not known:
+            return JSONResponse(
+                {"error": "unknown MCP session; call initialize again"}, status_code=404
+            )
+        if owner is not None and owner != principal:
+            return JSONResponse(
+                {"error": "that MCP session belongs to a different caller"}, status_code=403
+            )
     response = mcp.handle_payload(payload, principal=principal)
-    session_id = request.headers.get("mcp-session-id")
+    session_id = presented or None
     if not session_id and isinstance(payload, dict) and payload.get("method") == "initialize":
         session_id = f"mcp_{uuid.uuid4().hex[:16]}"
+        _remember_mcp_session(session_id, principal)
     extra_headers = {"Mcp-Session-Id": session_id} if session_id else {}
 
     if response is None or response == []:
@@ -441,7 +528,15 @@ async def verify_certificate(request: Request) -> JSONResponse:
     except (KeyError, TypeError):
         return JSONResponse({"error": "payload and signature_b64 are required"}, status_code=422)
     result = certificate.verify(payload, signature, body.get("public_key_pem"))
-    return JSONResponse(result)
+    # Same contract as the verify_certificate tool: the check succeeded even when
+    # the answer is "not valid", so expose an explicit boolean and status word.
+    return JSONResponse(
+        {
+            **result,
+            "ok": result["valid"],
+            "status": "valid" if result["valid"] else "invalid",
+        }
+    )
 
 
 @app.get("/money/{trip_id}")
@@ -449,7 +544,7 @@ def money(trip_id: str, request: Request) -> JSONResponse:
     denial = _check_origin(request)
     if denial:
         return denial
-    principal, denial = _principal_from(request)
+    principal, denial = _scoped_viewer(request)
     if denial:
         return denial
     db.ensure_schema()
@@ -457,7 +552,7 @@ def money(trip_id: str, request: Request) -> JSONResponse:
     row = conn.execute("SELECT user_id FROM trips WHERE id = ?", (trip_id,)).fetchone()
     if row is None:
         return JSONResponse({"error": f"trip {trip_id} does not exist"}, status_code=404)
-    if principal is not None and row["user_id"] != principal:
+    if row["user_id"] != principal:
         try:
             raise Unauthorized("that trip belongs to a different traveler", trip_id=trip_id)
         except Unauthorized as exc:
@@ -531,6 +626,10 @@ def xray_page(request: Request) -> HTMLResponse | JSONResponse:
         return JSONResponse({"error": "xray dashboard disabled"}, status_code=404)
     response = HTMLResponse(xray_ui.XRAY_HTML)
     principal = _page_principal(request)
+    if principal is None and not config.is_auth_required():
+        # Each anonymous viewer gets its own id, so the dashboard it then loads
+        # shows their trips rather than every other traveller's.
+        principal = f"anon_{uuid.uuid4().hex[:12]}"
     if principal:
         _set_ui_cookie(response, request, principal)
     return response
@@ -543,10 +642,10 @@ def xray_state(request: Request, trip_id: str | None = None) -> JSONResponse:
         return denial
     if not config.XRAY_ENABLED:
         return JSONResponse({"error": "xray dashboard disabled"}, status_code=404)
-    _, denial = _require_ui_principal(request)
+    principal, denial = _scoped_viewer(request)
     if denial:
         return denial
-    return JSONResponse(xray.snapshot(trip_id=trip_id))
+    return JSONResponse(xray.snapshot(trip_id=trip_id, principal=principal))
 
 
 @app.post("/xray/transcript", response_model=None)
@@ -554,7 +653,7 @@ async def xray_transcript(request: Request) -> JSONResponse:
     denial = _check_origin(request)
     if denial:
         return denial
-    _, denial = _principal_from(request)
+    principal, denial = _scoped_viewer(request)
     if denial:
         return denial
     if not config.XRAY_ENABLED:
@@ -580,7 +679,7 @@ async def xray_stream(
         return denial
     if not config.XRAY_ENABLED:
         return JSONResponse({"error": "xray dashboard disabled"}, status_code=404)
-    _, denial = _require_ui_principal(request)
+    principal, denial = _scoped_viewer(request)
     if denial:
         return denial
 
@@ -590,7 +689,7 @@ async def xray_stream(
         while True:
             if await request.is_disconnected():
                 break
-            snap = await asyncio.to_thread(xray.snapshot, trip_id=trip_id)
+            snap = await asyncio.to_thread(xray.snapshot, trip_id=trip_id, principal=principal)
             fp = xray.fingerprint(snap)
             if fp != last_fp:
                 last_fp = fp
@@ -622,6 +721,10 @@ def voice_page(request: Request) -> HTMLResponse | JSONResponse:
     # Open the page with `?token=<bearer>` once; the signed HttpOnly cookie then
     # authorises the orb's own /voice/* calls without a login screen.
     principal = _page_principal(request)
+    if principal is None and not config.is_auth_required():
+        # Bind the orb to a stable browser id so the trips it creates belong to
+        # the same viewer who later opens /xray in this browser.
+        principal = f"anon_{uuid.uuid4().hex[:12]}"
     if principal:
         _set_ui_cookie(response, request, principal)
     return response

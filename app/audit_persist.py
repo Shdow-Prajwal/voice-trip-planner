@@ -24,7 +24,9 @@ def _path() -> Path:
     return config.DATA_DIR / "rejected_actions.jsonl"
 
 
-_SENSITIVE_KEYS = {"voice_pin", "pin"}
+# `current_pin` is the proof required to replace a PIN, so it is just as
+# sensitive as the PIN itself and must never reach the rejected-action log.
+_SENSITIVE_KEYS = {"voice_pin", "pin", "current_pin", "old_pin"}
 
 
 def _sanitize_value(value: Any) -> Any:

@@ -19,7 +19,7 @@ from difflib import SequenceMatcher
 from typing import Any
 
 from . import config, db, inventory, ledger, trips
-from .errors import InvalidInput, NotApproved, ToolError
+from .errors import InvalidInput, NotApproved, NotFound, ToolError
 from .money import format_inr_short
 
 _SEAL_WORDS = (
@@ -149,6 +149,21 @@ def orthogonal_city_cue(code: str) -> tuple[str, tuple[str, ...]]:
     return (city, (city.lower(), upper.lower()))
 
 
+def _without_city_words(
+    synonyms: tuple[str, ...], city_code: str
+) -> tuple[str, ...]:
+    """Drop the destination's own name from its PROCL synonyms.
+
+    EchoSeal already requires the traveler to say the city; letting that same
+    word satisfy PROCL made the orthogonal lock a no-op. At least one synonym
+    survives, because the cue only exists to be sayable.
+    """
+    city = inventory.CODE_TO_CITY.get(city_code, city_code)
+    banned = {city_code.lower(), str(city).lower()}
+    kept = tuple(s for s in synonyms if str(s).lower() not in banned)
+    return kept or tuple(s for s in synonyms if str(s).lower() != city_code.lower())
+
+
 def compute_procl_challenge(
     *,
     amount_paise: int,
@@ -174,7 +189,7 @@ def compute_procl_challenge(
     field_hazards["destination"] = dest_hazard
     if dest_hazard >= 0.45:
         label, syns = orthogonal_city_cue(upper_dest)
-        cue_groups.append((dest_hazard, label, syns))
+        cue_groups.append((dest_hazard, label, _without_city_words(syns, upper_dest)))
 
     # 2. Price magnitude twin hazard (13..19k <-> 30..90k or 1300..1900).
     amt_sim = 0.90 if twins else 0.20
@@ -210,7 +225,7 @@ def compute_procl_challenge(
     if not selected:
         # Fallback orthogonal attribute ensures at least 1 semantic cue is always available.
         label, syns = orthogonal_city_cue(upper_dest)
-        selected = [(dest_hazard, label, syns)]
+        selected = [(dest_hazard, label, _without_city_words(syns, upper_dest))]
 
     challenge_words = " ".join(label for _, label, _ in selected)
     required_cue_groups = [list(syns) for _, _, syns in selected]
@@ -300,6 +315,31 @@ def phonetic_flight_code(code: str) -> str:
     return text
 
 
+_ONES_WORDS = (
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+    "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+    "seventeen", "eighteen", "nineteen",
+)
+_TENS_WORDS = ("", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety")
+
+
+def _rupee_words(number: int) -> str:
+    """Standard English wording for a rupee count, used for the spoken hint."""
+    if number < 20:
+        return _ONES_WORDS[number]
+    if number < 100:
+        tens, ones = divmod(number, 10)
+        return _TENS_WORDS[tens] + (f"-{_ONES_WORDS[ones]}" if ones else "")
+    if number < 1000:
+        hundreds, rest = divmod(number, 100)
+        return f"{_ONES_WORDS[hundreds]} hundred" + (f" {_rupee_words(rest)}" if rest else "")
+    if number < 100_000:
+        thousands, rest = divmod(number, 1000)
+        return f"{_rupee_words(thousands)} thousand" + (f" {_rupee_words(rest)}" if rest else "")
+    lakhs, rest = divmod(number, 100_000)
+    return f"{_rupee_words(lakhs)} lakh" + (f" {_rupee_words(rest)}" if rest else "")
+
+
 def phonetic_amount(paise: int) -> str:
     base = format_inr_short(paise)
     if paise <= 0 or paise % 100 != 0:
@@ -307,16 +347,18 @@ def phonetic_amount(paise: int) -> str:
     rupees = paise // 100
     if rupees >= 1000:
         th = rupees // 1000
-        rem = rupees % 1000
+        # Digit-spelled stems only disambiguate a whole twin magnitude
+        # (17,000 vs 70,000). Once there is a remainder, plain words are both
+        # shorter and unambiguous, so "17,500" is never spoken as "one-seven
+        # thousand 500".
         if th in _TWIN_STEMS:
-            d0, d1 = _DIGIT_WORDS[th // 10], _DIGIT_WORDS[th % 10]
-            if rem == 0:
+            if rupees % 1000 == 0:
+                d0, d1 = _DIGIT_WORDS[th // 10], _DIGIT_WORDS[th % 10]
                 return f"{base} ({d0}-{d1} thousand)"
-            return f"{base} ({d0}-{d1} thousand {rem})"
-    elif 1300 <= rupees <= 1900 and rupees % 100 == 0:
-        h = rupees // 100
-        d0, d1 = _DIGIT_WORDS[h // 10], _DIGIT_WORDS[h % 10]
-        return f"{base} ({d0}-{d1} hundred)"
+            return f"{base} ({_rupee_words(rupees)})"
+        if 1300 <= rupees <= 1900 and rupees % 100 == 0:
+            # 1,500 versus 15,000 is the same acoustic confusion one magnitude down.
+            return f"{base} ({_rupee_words(rupees)})"
     return base
 
 
@@ -925,22 +967,35 @@ def verify_spoken_echo(
                 heard_entity=bad_tok,
             )
 
-    # Reject wrong numbers even if PROCL cues are also present.
-    wrong_parsed = [p for p in parsed if p not in accepted]
-    if wrong_parsed:
+    # Reject wrong numbers even if PROCL cues are also present. When someone
+    # corrects themselves out loud ("not 500, 10,500"), the last amount spoken
+    # is the one they mean, so a final accepted number wins over earlier noise.
+    if parsed and accepted and parsed[-1] not in accepted:
         raise NotApproved(
-            f"Hold on: you said {phonetic_amount(wrong_parsed[0])}, but this booking is "
+            f"Hold on: you said {phonetic_amount(parsed[-1])}, but this booking is "
             f"{phonetic_amount(expected)}. Nothing moved.",
             hint="ask the traveler to repeat the exact price",
             code="AcousticMismatch",
             requires_echo=True,
-            heard_paise=wrong_parsed[0],
+            heard_paise=parsed[-1],
             expected_paise=expected,
         )
 
     # Allow 2-word PROCL orthogonal semantic lock when no wrong numbers/homophones exist.
     if _matches_procl_cues(padded, procl_lock):
         return
+
+    if requires_procl:
+        # PROCL is a gate, not a suggestion: an EchoSeal readback that omits the
+        # orthogonal cue must not silently satisfy the lock.
+        expected_cues = procl_lock.get("challenge_words") or "the orthogonal region cue"
+        raise NotApproved(
+            f"PROCL lock did not match '{expected_cues}'. Nothing moved.",
+            hint=f"ask the traveler to also say '{expected_cues}' in spoken_echo",
+            code="ProclRequired",
+            requires_procl=True,
+            procl_challenge=procl_lock,
+        )
 
     if not any(p in accepted for p in parsed):
         if requires_procl and not requires_echo:
@@ -1245,7 +1300,8 @@ def stress_replay_itinerary(
 def _trip_mental_snapshot(conn: sqlite3.Connection, trip_id: str) -> dict[str, Any]:
     trip = trips.get_trip(conn, trip_id)
     money = trip["money"]
-    seal, eq, _ = trip_voice_seal(conn, trip_id)
+    seal, _chain_head, _ = trip_voice_seal(conn, trip_id)
+    eq = canonical_equation(money)
     rows = conn.execute(
         "SELECT id, kind, title, status, price_paise, hold_expires_at FROM bookings "
         "WHERE trip_id = ? AND status IN ('held','confirmed') ORDER BY created_at",
@@ -1302,9 +1358,20 @@ def sync_mental_model(
     version = int(row["version"]) if row else 0
 
     delta: list[str] = []
-    if switch_branch and switch_branch.strip() in branches:
-        compare_base = branches[switch_branch.strip()]
-        delta.append(f"Comparing live trip against branch {switch_branch.strip()}")
+    if switch_branch and switch_branch.strip():
+        wanted = switch_branch.strip()
+        if wanted not in branches:
+            raise NotFound(
+                f"no saved branch named {wanted!r}",
+                switch_branch=wanted,
+                available_branches=sorted(branches),
+                hint=(
+                    f"save it first with save_branch={wanted!r}, or compare against a "
+                    "branch listed in available_branches"
+                ),
+            )
+        compare_base = branches[wanted]
+        delta.append(f"Comparing live trip against branch {wanted}")
     else:
         compare_base = prev
 

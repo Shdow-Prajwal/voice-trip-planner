@@ -43,8 +43,11 @@ INSTRUCTIONS = (
     "with the returned approval_token. Use verify_spoken_claim to verify spoken balance/quote "
     "claims, sync_mental_model to track diffs and comparison branches, and solve_disruption_salvage "
     "+ execute_salvage_plan to recover disrupted trips within budget. State prices cleanly in plain-speech "
-    "rupees from tool results only; "
-    "use reset_demo_data between demo runs if needed."
+    "rupees from tool results only. "
+    "Time limits: holds expire after 300 s, quotes after 900 s, approval tokens after 180 s, "
+    "and staged salvage plans after 300 s. "
+    "reset_demo_data only works when the operator started the server with TRIP_ALLOW_DEMO_RESET=1; "
+    "otherwise it returns Unauthorized and the demo cannot be wiped by a caller."
 )
 
 
@@ -112,15 +115,35 @@ def _resources(principal: str | None) -> list[dict[str, Any]]:
 def _initialize(params: dict[str, Any]) -> dict[str, Any]:
     requested = params.get("protocolVersion")
     version = requested if requested in LEGACY_PROTOCOL_VERSIONS else LATEST_LEGACY_VERSION
-    return {
+    result: dict[str, Any] = {
         "protocolVersion": version,
         "capabilities": _capabilities(),
         "serverInfo": {"name": SERVER_NAME, "version": __version__},
         "instructions": INSTRUCTIONS,
     }
+    if requested and version != requested:
+        # Never silently downgrade: say which revision was asked for, which one
+        # was negotiated, and where the newer one is advertised.
+        result["_meta"] = {
+            "requestedProtocolVersion": requested,
+            "negotiatedProtocolVersion": version,
+            "supportedVersions": list(SUPPORTED_PROTOCOL_VERSIONS),
+            "note": (
+                f"{requested!r} is not a handshake revision this server implements; "
+                f"negotiated {version!r}. Call server/discover for the full list."
+            ),
+        }
+    return result
 
 
-_REDACTED_DETAIL_KEYS = {"pin", "voice_pin", "token", "approval_token"}
+_REDACTED_DETAIL_KEYS = {
+    "pin",
+    "voice_pin",
+    "current_pin",
+    "old_pin",
+    "token",
+    "approval_token",
+}
 
 
 def _format_tool_error_text(exc: ToolError) -> str:
@@ -281,7 +304,14 @@ def handle(message: dict[str, Any], principal: str | None = None) -> dict[str, A
                     "resultType": "complete",
                 },
             )
-        if uri == "trip://xray/snapshot" and (principal is None or not config.is_auth_required()):
+        if uri == "trip://xray/snapshot":
+            if principal is None and not config.XRAY_GLOBAL:
+                return _error(
+                    request_id,
+                    -32001,
+                    "an identity is required to read the x-ray snapshot; send x-principal "
+                    "so the snapshot can be scoped to your trips",
+                )
             return _result(
                 request_id,
                 {
@@ -289,7 +319,9 @@ def handle(message: dict[str, Any], principal: str | None = None) -> dict[str, A
                         {
                             "uri": uri,
                             "mimeType": "application/json",
-                            "text": json.dumps(xray.snapshot(), indent=2, default=str),
+                            "text": json.dumps(
+                                xray.snapshot(principal=principal), indent=2, default=str
+                            ),
                         }
                     ],
                     "cacheScope": "private",

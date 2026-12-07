@@ -133,17 +133,34 @@ def describe(conn: sqlite3.Connection, trip_id: str) -> dict[str, Any]:
     available = current["budget_available"]
     pending = current["refunds_pending"]
     spent = current["committed"] + current["penalties_spent"]
+    settled_refunds = refunds_settled(conn, trip_id)
     summary = {
         "currency": "INR",
         "initial_budget_paise": budget,
         "initial_budget": format_inr(budget),
         "held_paise": current["held"],
+        "held": format_inr(current["held"]),
         "committed_paise": current["committed"],
+        "committed": format_inr(current["committed"]),
         "penalties_paise": current["penalties_spent"],
+        "penalties": format_inr(current["penalties_spent"]),
         "refunds_pending_paise": pending,
-        "refunds_settled_paise": refunds_settled(conn, trip_id),
+        "refunds_pending": format_inr(pending),
+        "refunds_settled_paise": settled_refunds,
+        "refunds_settled": format_inr(settled_refunds),
+        # Deliberately cumulative: it counts money returned by every change and
+        # cancellation, so it can legitimately exceed the trip budget. Spoken as a
+        # running total, never as a balance.
+        "refunds_settled_note": (
+            "cumulative refunds across all changes; not a balance and may exceed the budget"
+        ),
         "available_paise": available,
         "available": format_inr(available),
+        # Explicit alias for the number a hold/booking will actually be checked
+        # against, so an agent never has to know that "unallocated" counts held
+        # money and "available" does not.
+        "spendable_paise": available,
+        "spendable": format_inr(available),
         # Spendable now. Pending refunds are deliberately excluded.
         "remaining_budget_paise": available,
         "remaining_budget": format_inr(available),
@@ -152,6 +169,10 @@ def describe(conn: sqlite3.Connection, trip_id: str) -> dict[str, Any]:
         # spent yet but is certainly no longer available.
         "unallocated_paise": available + current["held"] + pending,
         "unallocated": format_inr(available + current["held"] + pending),
+        "unallocated_includes_paise": current["held"] + pending,
+        "unallocated_includes": (
+            "held money and pending refunds; use spendable_paise for what a new hold can use"
+        ),
         "spent_paise": spent,
         "spent": format_inr(spent),
         "identity_ok": sum(current[b] for b in PARTITION_BUCKETS) == budget,

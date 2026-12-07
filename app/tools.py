@@ -36,6 +36,7 @@ from .errors import (
     Conflict,
     IdempotencyConflict,
     InvalidInput,
+    NotApproved,
     NotFound,
     ToolError,
     Unauthorized,
@@ -104,15 +105,26 @@ def _parse_rupees_value(raw: Any, *, field: str) -> int:
 
 
 def _budget_from_args(args: dict[str, Any]) -> int | None:
-    if "budget_paise" in args and args["budget_paise"] is not None:
+    # Collect every supplied spelling first: silently preferring budget_paise
+    # over budget_rupees (or vice versa) can create a trip at the wrong price.
+    supplied: list[tuple[str, int]] = []
+    if args.get("budget_paise") is not None:
         raw_paise = args["budget_paise"]
         if isinstance(raw_paise, bool) or not isinstance(raw_paise, int):
             raise InvalidInput("budget_paise must be an integer number of paise", field="budget_paise")
-        return int(raw_paise)
+        supplied.append(("budget_paise", int(raw_paise)))
     for key in ("budget_rupees", "budget", "total_budget_rupees"):
         if key in args and args[key] is not None:
-            return _parse_rupees_value(args[key], field=key)
-    return None
+            supplied.append((key, _parse_rupees_value(args[key], field=key)))
+    if not supplied:
+        return None
+    if len({value for _, value in supplied}) > 1:
+        raise InvalidInput(
+            "conflicting budget arguments: " + ", ".join(f"{k}={v}" for k, v in supplied),
+            hint="send exactly one of budget_rupees, budget, total_budget_rupees or budget_paise",
+            fields=[k for k, _ in supplied],
+        )
+    return supplied[0][1]
 
 
 def _idempotent(
@@ -150,6 +162,17 @@ def _idempotent(
         (scope, digest, json.dumps(result, default=str), db.utcnow()),
     )
     return result
+
+
+def _date_warnings(value: Any, field: str) -> list[str]:
+    """A date in the past is stored, not silently ignored — say so out loud."""
+    try:
+        parsed = inventory.parse_date(str(value), field)
+    except ToolError:
+        return []
+    if parsed < date.today():
+        return [f"{field} {parsed.isoformat()} is in the past; these results are for that date"]
+    return []
 
 
 def _trip_defaults(conn: sqlite3.Connection, args: dict[str, Any]) -> tuple[str, Any]:
@@ -190,11 +213,10 @@ def _create_trip(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, An
     destination = _str(args, "destination", required=False) or _str(args, "to_city", required=False) or _str(args, "to", required=False)
     if not destination:
         raise InvalidInput("destination is required", field="destination")
-    start_raw = (
-        _str(args, "start_date", required=False)
-        or _str(args, "checkin", required=False)
-        or (date.today() + timedelta(days=30)).isoformat()
-    )
+    start_raw = _str(args, "start_date", required=False) or _str(args, "checkin", required=False)
+    start_defaulted = start_raw is None
+    if start_defaulted:
+        start_raw = (date.today() + timedelta(days=30)).isoformat()
     end_raw = _str(args, "end_date", required=False) or _str(args, "checkout", required=False)
     if not end_raw:
         parsed_start = inventory.parse_date(start_raw, "start_date")
@@ -218,6 +240,21 @@ def _create_trip(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, An
         budget_paise=budget,
         preferences=raw_prefs or {},
     )
+    warnings: list[str] = []
+    parsed_start = inventory.parse_date(start_raw, "start_date")
+    if parsed_start < date.today():
+        warnings.append(
+            f"start_date {parsed_start.isoformat()} is in the past; the itinerary is "
+            "still stored exactly as given"
+        )
+    if start_defaulted:
+        trip["start_date_defaulted"] = True
+        warnings.append(
+            f"no start_date was given, so it defaulted to {parsed_start.isoformat()} (today + 30 days)"
+        )
+    if warnings:
+        trip["date_warnings"] = warnings
+        trip["spoken"] = trip["spoken"] + " Note: " + "; ".join(warnings) + "."
     seal, eq, _ = trust_voice.seal_footer(conn, trip["trip_id"], trip["money"])
     trip["voice_seal"] = seal
     trip["spoken_equation"] = eq
@@ -234,6 +271,7 @@ def _create_trip(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, An
 
 def _get_trip(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
     trip_id, _ = _trip_defaults(conn, args)
+    trips.refresh_status(conn, trip_id)
     trip = trips.get_trip(conn, trip_id)
     seal, eq, footer = trust_voice.seal_footer(conn, trip_id, trip["money"])
     traps = trust_voice.scan_traps(conn, trip_id)
@@ -290,30 +328,47 @@ def _search_flights(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str,
     prefs = json.loads(trip["preferences"] or "{}") if trip else {}
     ranking = recommend.rank_flights(results, prefs)
     capacity.annotate(conn, ranking["ranked"])
+    query = {
+        "origin": origin,
+        "destination": destination,
+        # Resolved codes travel with the raw words, so a caller can echo the
+        # airport the server actually searched instead of guessing.
+        "origin_code": inventory.city_code(str(origin), "origin"),
+        "destination_code": inventory.city_code(str(destination), "destination"),
+        "depart_date": str(depart_date),
+    }
+    warnings = _date_warnings(depart_date, "depart_date")
     if trip_id:
         spare = ledger.headroom(conn, trip_id)
         affordable = [item for item in ranking["ranked"] if item["price_paise"] <= spare]
+        for item in ranking["ranked"]:
+            item["affordable"] = item["price_paise"] <= spare
         stress = trust_voice.stress_replay_itinerary(conn, trip_id, candidate=ranking.get("recommended"))
+        spoken = (
+            f"{len(results)} flights on {depart_date}. " + ranking["spoken"]
+            + f" You have {format_inr_short(spare)} of the budget unallocated."
+        )
+        if results and not affordable:
+            spoken += " None of these fits the remaining budget, so a hold would be refused."
         return {
             "trip_id": trip_id,
             "provider": config.PROVIDER_MODE,
-            "query": {"origin": origin, "destination": destination, "depart_date": str(depart_date)},
+            "query": query,
             "count": len(results),
             "unallocated_budget_paise": spare,
             "unallocated_budget": format_inr_short(spare),
             "affordable_item_ids": [item["item_id"] for item in affordable],
             "stress_replay": stress,
+            "date_warnings": warnings,
             **ranking,
-            "spoken": (
-                f"{len(results)} flights on {depart_date}. " + ranking["spoken"]
-                + f" You have {format_inr_short(spare)} of the budget unallocated."
-            ),
+            "spoken": spoken,
         }
     return {
         "trip_id": None,
         "provider": config.PROVIDER_MODE,
-        "query": {"origin": origin, "destination": destination, "depart_date": str(depart_date)},
+        "query": query,
         "count": len(results),
+        "date_warnings": warnings,
         "note": "Stateless search. Call create_trip then search_flights(trip_id=...) to get bookable quote_ids.",
         **ranking,
         "spoken": f"{len(results)} flights on {depart_date}. " + ranking["spoken"],
@@ -346,27 +401,43 @@ def _search_hotels(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, 
     prefs = json.loads(trip["preferences"] or "{}") if trip else {}
     ranking = recommend.rank_hotels(results, prefs)
     capacity.annotate(conn, ranking["ranked"])
+    query = {"city": city, "city_code": inventory.city_code(str(city), "city"), "checkin": str(checkin), "checkout": str(checkout)}
+    warnings = _date_warnings(checkin, "checkin") + _date_warnings(checkout, "checkout")
+    for item in ranking["ranked"]:
+        item["affordable"] = None
     if trip_id:
         spare = ledger.headroom(conn, trip_id)
+        for item in ranking["ranked"]:
+            item["affordable"] = item["price_paise"] <= spare
+        affordable = [i for i in ranking["ranked"] if i["affordable"]]
+        spoken = (
+            f"{len(results)} hotels for those dates. " + ranking["spoken"]
+            + f" You have {format_inr_short(spare)} of the budget unallocated."
+        )
+        if results and not affordable:
+            spoken += " None of these fits the remaining budget, so a hold would be refused."
         return {
             "trip_id": trip_id,
             "provider": config.PROVIDER_MODE,
-            "query": {"city": city, "checkin": str(checkin), "checkout": str(checkout)},
+            "query": query,
             "count": len(results),
+            # `count` is everything the city has; `matched_count` is what survived
+            # the preferences filter and therefore fills `ranked`.
+            "matched_count": len(ranking["ranked"]),
             "unallocated_budget_paise": spare,
             "unallocated_budget": format_inr_short(spare),
-            "affordable_item_ids": [i["item_id"] for i in ranking["ranked"] if i["price_paise"] <= spare],
+            "affordable_item_ids": [i["item_id"] for i in affordable],
+            "date_warnings": warnings,
             **ranking,
-            "spoken": (
-                f"{len(results)} hotels for those dates. " + ranking["spoken"]
-                + f" You have {format_inr_short(spare)} of the budget unallocated."
-            ),
+            "spoken": spoken,
         }
     return {
         "trip_id": None,
         "provider": config.PROVIDER_MODE,
-        "query": {"city": city, "checkin": str(checkin), "checkout": str(checkout)},
+        "query": query,
         "count": len(results),
+        "matched_count": len(ranking["ranked"]),
+        "date_warnings": warnings,
         "note": "Stateless search. Call create_trip then search_hotels(trip_id=...) to get bookable quote_ids.",
         **ranking,
         "spoken": f"{len(results)} hotels for those dates. " + ranking["spoken"],
@@ -395,23 +466,36 @@ def _search_activities(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[s
         inventory.attach_quotes(conn, trip_id, results)
     ranking = recommend.rank_activities(results)
     capacity.annotate(conn, ranking["ranked"])
+    query = {"city": city, "city_code": inventory.city_code(str(city), "city"), "date": str(day)}
+    warnings = _date_warnings(day, "date")
+    for item in ranking["ranked"]:
+        item["affordable"] = None
     if trip_id:
         spare = ledger.headroom(conn, trip_id)
+        for item in ranking["ranked"]:
+            item["affordable"] = item["price_paise"] <= spare
+        affordable = [i for i in ranking["ranked"] if i["affordable"]]
+        spoken = ranking["spoken"] + f" You have {format_inr_short(spare)} unallocated."
+        if results and not affordable:
+            spoken += " None of these fits the remaining budget, so booking one would be refused."
         return {
             "trip_id": trip_id,
             "provider": config.PROVIDER_MODE,
-            "query": {"city": city, "date": str(day)},
+            "query": query,
             "count": len(results),
             "unallocated_budget_paise": spare,
             "unallocated_budget": format_inr_short(spare),
+            "affordable_item_ids": [i["item_id"] for i in affordable],
+            "date_warnings": warnings,
             **ranking,
-            "spoken": ranking["spoken"] + f" You have {format_inr_short(spare)} unallocated.",
+            "spoken": spoken,
         }
     return {
         "trip_id": None,
         "provider": config.PROVIDER_MODE,
-        "query": {"city": city, "date": str(day)},
+        "query": query,
         "count": len(results),
+        "date_warnings": warnings,
         "note": "Stateless search. Call create_trip then search_activities(trip_id=...) to get bookable quote_ids.",
         **ranking,
         "spoken": ranking["spoken"],
@@ -599,8 +683,19 @@ def _book_activity(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, 
 
 
 def _set_voice_pin(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    trip_id = _str(args, "trip_id")
+    # A locked-out trip must not be re-keyed: otherwise the lockout is bypassed
+    # by replacing the PIN and starting fresh guesses.
+    locked_for = approvals.lockout_remaining(trip_id)
+    if locked_for:
+        raise NotApproved(
+            "this trip is temporarily locked after failed confirmation attempts; the voice PIN cannot be changed",
+            retry_after_seconds=locked_for,
+            trip_id=trip_id,
+        )
     pin = _str(args, "voice_pin", required=False) or _str(args, "pin", required=False) or ""
-    return trips.set_voice_pin(conn, trip_id=_str(args, "trip_id"), pin=pin)
+    current = _str(args, "current_pin", required=False) or _str(args, "old_pin", required=False)
+    return trips.set_voice_pin(conn, trip_id=trip_id, pin=pin, current_pin=current)
 
 
 def _reset_demo_data(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
@@ -720,6 +815,13 @@ def _update_budget(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, 
     bookings.expire_holds(conn, trip_id)
 
     explicit_budget = _budget_from_args(args)
+    has_delta = args.get("delta_rupees") is not None
+    if explicit_budget is not None and has_delta:
+        raise InvalidInput(
+            "provide either budget_rupees (the new total) or delta_rupees (the change), not both",
+            hint="two conflicting totals cannot both be honoured; a dropped delta is a silent misquote",
+            fields=["budget_rupees", "delta_rupees"],
+        )
     if explicit_budget is not None:
         return _idempotent(
             conn,
@@ -1044,9 +1146,12 @@ def _get_budget(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any
     money = ledger.describe(conn, trip_id)
     seal, eq, footer = trust_voice.seal_footer(conn, trip_id, money)
     traps = trust_voice.scan_traps(conn, trip_id)
+    held = int(money.get("held_paise") or 0)
+    held_note = f", and another {money['held']} is on hold" if held else ""
     body = (
         f"You have spent {money['spent']} of your {money['initial_budget']} budget. "
-        f"{money['remaining_budget']} is unallocated, and "
+        f"{money['remaining_budget']} is spendable now{held_note}; "
+        f"{money['unallocated']} is unspent in total, and "
         f"{format_inr_short(int(money['refunds_settled_paise']))} has been refunded so far. "
         + footer
     )
@@ -1132,13 +1237,30 @@ def _export_certificate(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[
     trip_id, _ = _trip_defaults(conn, args)
     path = certificate.write_to_disk(conn, trip_id)
     db.audit("certificate.exported", trip_id=trip_id, path=str(path))
+    # The file lives on the server, which a remote MCP client cannot read. Return
+    # the signed document itself so the caller can archive or re-verify it.
+    record = conn.execute(
+        "SELECT id, payload, digest, signature FROM certificates WHERE trip_id = ? "
+        "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        (trip_id,),
+    ).fetchone()
+    document = {
+        "certificate_id": record["id"],
+        "digest_sha256": record["digest"],
+        "signature_b64": record["signature"],
+        "payload": json.loads(record["payload"]),
+    }
     return {
         "trip_id": trip_id,
-        "delivery": "file",
+        "delivery": "inline",
+        "certificate": document,
+        "server_path": str(path),
         "path": str(path),
+        "verified_locally": certificate.verify(document["payload"], document["signature_b64"])["valid"],
         "spoken": (
-            f"The signed reconciliation certificate has been exported to {path.name}. "
-            "No email is sent: this build has no mail provider, and saying otherwise would be untrue."
+            f"The signed reconciliation certificate for {trip_id} is attached in full "
+            f"(digest {record['digest'][:16]}), so it can be verified without reaching the server. "
+            "A copy was also written on the server; no email is sent."
         ),
     }
 
@@ -1153,6 +1275,10 @@ def _verify_certificate(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[
     result = certificate.verify(payload, str(signature), args.get("public_key_pem"))
     return {
         **result,
+        # The check itself ran fine, so this is not a tool error; branch on `valid`
+        # (or its alias `ok`) instead of isError.
+        "ok": result["valid"],
+        "status": "valid" if result["valid"] else "invalid",
         "spoken": "Signature valid." if result["valid"] else f"Signature invalid: {result['reason']}",
     }
 
@@ -1198,7 +1324,12 @@ def _schema(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
 
 TOOLS: dict[str, dict[str, Any]] = {
     "create_trip": {
-        "description": "Create a trip from the traveler's request. Budget may be given in rupees (defaults to ₹50,000 if omitted).",
+        "description": (
+            "Create a trip from the traveler's request. Budget may be given in rupees "
+            "(defaults to ₹50,000 if omitted). start_date defaults to today + 30 days and "
+            "end_date to start + 3 days; both defaults are reported as date_warnings. "
+            "A start date in the past is accepted but flagged, never silently corrected."
+        ),
         "inputSchema": _schema(
             {
                 "user_id": {"type": "string", "description": "Traveler name or id (optional)."},
@@ -1227,7 +1358,11 @@ TOOLS: dict[str, dict[str, Any]] = {
         "mutating": False,
     },
     "search_flights": {
-        "description": "Search flights (pass trip_id for bookable quote_ids, or origin/destination/depart_date directly).",
+        "description": (
+            "Search flights (pass trip_id for bookable quote_ids, or origin/destination/depart_date directly). "
+            f"Quotes stay bookable for {config.QUOTE_TTL_SECONDS} seconds. With trip_id, each option "
+            "carries affordable=true/false against the remaining budget."
+        ),
         "inputSchema": _schema(
             {
                 "trip_id": _TRIP_ID,
@@ -1242,7 +1377,11 @@ TOOLS: dict[str, dict[str, Any]] = {
         "mutating": False,
     },
     "search_hotels": {
-        "description": "Search hotels (pass trip_id for bookable quote_ids, or city/checkin/checkout directly).",
+        "description": (
+            "Search hotels (pass trip_id for bookable quote_ids, or city/checkin/checkout directly). "
+            f"Quotes stay bookable for {config.QUOTE_TTL_SECONDS} seconds. With trip_id, each option "
+            "carries affordable=true/false against the remaining budget."
+        ),
         "inputSchema": _schema(
             {
                 "trip_id": _TRIP_ID,
@@ -1257,7 +1396,11 @@ TOOLS: dict[str, dict[str, Any]] = {
         "mutating": False,
     },
     "search_activities": {
-        "description": "Search tours and activities in a city (pass trip_id for bookable quote_ids, or city/date directly).",
+        "description": (
+            "Search tours and activities in a city (pass trip_id for bookable quote_ids, or city/date directly). "
+            f"Quotes stay bookable for {config.QUOTE_TTL_SECONDS} seconds. With trip_id it returns the "
+            "same unallocated_budget, affordable_item_ids and per-item affordable flag as flight/hotel search."
+        ),
         "inputSchema": _schema(
             {"trip_id": _TRIP_ID, "city": {"type": "string"}, "date": {"type": "string"}}, []
         ),
@@ -1266,7 +1409,10 @@ TOOLS: dict[str, dict[str, Any]] = {
         "mutating": False,
     },
     "hold_flight": {
-        "description": "Step 1 of flight booking: reserve quote_id and return booking_id. Next call request_approval then confirm_flight.",
+        "description": (
+            "Step 1 of flight booking: reserve quote_id and return booking_id. Next call "
+            f"request_approval then confirm_flight. The hold expires after {config.HOLD_TTL_SECONDS} seconds."
+        ),
         "inputSchema": _schema(
             {"trip_id": _TRIP_ID, "quote_id": _QUOTE_ID, "idempotency_key": _IDEMPOTENCY},
             ["trip_id", "quote_id"],
@@ -1308,7 +1454,10 @@ TOOLS: dict[str, dict[str, Any]] = {
         "mutating": True,
     },
     "change_flight": {
-        "description": "Swap the active flight for a newly quoted one. Cancels, refunds, and rebooks as one saga.",
+        "description": (
+            "Swap the active flight for a newly quoted one. Cancels, refunds, and rebooks as one saga. "
+            "Changing to the flight already booked is refused up front: no fee is charged for a no-op."
+        ),
         "inputSchema": _schema(
             {
                 "trip_id": _TRIP_ID,
@@ -1324,7 +1473,10 @@ TOOLS: dict[str, dict[str, Any]] = {
         "mutating": True,
     },
     "hold_hotel": {
-        "description": "Step 1 of hotel booking: reserve quote_id and return booking_id. Next call request_approval then confirm_hotel.",
+        "description": (
+            "Step 1 of hotel booking: reserve quote_id and return booking_id. Next call "
+            f"request_approval then confirm_hotel. The hold expires after {config.HOLD_TTL_SECONDS} seconds."
+        ),
         "inputSchema": _schema(
             {"trip_id": _TRIP_ID, "quote_id": _QUOTE_ID, "idempotency_key": _IDEMPOTENCY},
             ["trip_id", "quote_id"],
@@ -1366,7 +1518,10 @@ TOOLS: dict[str, dict[str, Any]] = {
         "mutating": True,
     },
     "change_hotel": {
-        "description": "Swap the active hotel for a newly quoted one, with refund and penalty handled by the saga.",
+        "description": (
+            "Swap the active hotel for a newly quoted one, with refund and penalty handled by the saga. "
+            "Changing to the hotel already booked is refused up front: no fee is charged for a no-op."
+        ),
         "inputSchema": _schema(
             {
                 "trip_id": _TRIP_ID,
@@ -1418,7 +1573,9 @@ TOOLS: dict[str, dict[str, Any]] = {
         "description": (
             "Ask for permission to commit money. Returns a single-use token bound to the exact "
             "action, target, trip and price, plus the sentence to say out loud. Read the phrase, "
-            "wait for a spoken yes, then pass the token to the action."
+            f"wait for a spoken yes, then pass the token to the action. The token expires after "
+            f"{config.APPROVAL_TTL_SECONDS} seconds. Refused for a target that is already final "
+            "(confirmed, cancelled, or already used) — there is nothing left to approve."
         ),
         "inputSchema": _schema(
             {
@@ -1447,7 +1604,17 @@ TOOLS: dict[str, dict[str, Any]] = {
         "mutating": True,
     },
     "settle_refund": {
-        "description": "Settle a pending refund once a provider confirms it. Rejects a second settlement.",
+        "description": (
+            "Settle a pending refund once a provider confirms it."
+            + (
+                " This deployment settles refunds immediately, so cancellations already report "
+                "status 'settled' and calling this returns AlreadyFinal; it only has work to do when "
+                "the server runs with SETTLE_REFUNDS_IMMEDIATELY=0."
+                if config.SETTLE_REFUNDS_IMMEDIATELY
+                else " Refunds stay pending (SETTLE_REFUNDS_IMMEDIATELY=0) until this is called."
+            )
+            + " Rejects a second settlement."
+        ),
         "inputSchema": _schema(
             {"trip_id": _TRIP_ID, "refund_id": {"type": "string", "description": "refund_id from a cancellation."}},
             ["trip_id", "refund_id"],
@@ -1499,13 +1666,20 @@ TOOLS: dict[str, dict[str, Any]] = {
         "mutating": True,
     },
     "export_certificate": {
-        "description": "Write the signed certificate to a JSON file. No email is sent.",
+        "description": (
+            "Export the signed certificate. Returns the full payload + signature inline so a remote "
+            "client can archive and re-verify it, and also writes a copy on the server. No email is sent."
+        ),
         "inputSchema": _schema({"trip_id": _TRIP_ID}, ["trip_id"]),
         "handler": _export_certificate,
         "mutating": True,
     },
     "verify_certificate": {
-        "description": "Verify a certificate's signature against the payload.",
+        "description": (
+            "Verify a certificate's signature against the payload. A forged or edited certificate is "
+            "a successful check with a negative answer: isError stays false, so branch on 'valid' "
+            "(alias 'ok'); 'status' is 'valid' or 'invalid'."
+        ),
         "inputSchema": _schema(
             {"payload": {"type": "object"}, "signature_b64": {"type": "string"}, "public_key_pem": {"type": "string"}},
             ["payload", "signature_b64"],
@@ -1514,15 +1688,23 @@ TOOLS: dict[str, dict[str, Any]] = {
         "mutating": False,
     },
     "set_voice_pin": {
-        "description": "Set or update a 4-to-8 character spoken voice PIN required before any money moves on this trip.",
+        "description": (
+            "Set or update a 4-to-8 character spoken voice PIN required before any money moves on this trip. "
+            "The first PIN needs no proof; replacing an existing PIN requires current_pin, and the change "
+            "is refused while the trip is locked out after failed attempts."
+        ),
         "inputSchema": _schema(
             {
                 "trip_id": _TRIP_ID,
                 "voice_pin": {"type": "string", "description": "4 to 8 digits/characters chosen by the traveler."},
+                "current_pin": {
+                    "type": "string",
+                    "description": "The existing PIN. Required only when replacing a PIN already set on this trip.",
+                },
             },
             ["trip_id", "voice_pin"],
         ),
-        "aliases": {"pin"},
+        "aliases": {"pin", "old_pin"},
         "handler": _set_voice_pin,
         "mutating": True,
     },
@@ -1584,13 +1766,21 @@ TOOLS: dict[str, dict[str, Any]] = {
         "mutating": True,
     },
     "reset_demo_data": {
-        "description": "Clear all trips, bookings, and ledger state so evaluators can start fresh between tests.",
+        "description": (
+            "Clear all trips, bookings, and ledger state so evaluators can start fresh between tests. "
+            "Disabled unless the operator starts the server with TRIP_ALLOW_DEMO_RESET=1; when "
+            "disabled it returns Unauthorized and changes nothing."
+        ),
         "inputSchema": _schema({}, []),
         "handler": _reset_demo_data,
         "mutating": True,
     },
     "update_budget": {
-        "description": "Raise or safely adjust a trip's budget via a balanced ADJUST_BUDGET ledger entry.",
+        "description": (
+            "Raise or safely adjust a trip's budget via a balanced ADJUST_BUDGET ledger entry. "
+            "Pass either budget_rupees (the new total) or delta_rupees (the change), never both; "
+            "sending both is rejected instead of silently dropping the delta."
+        ),
         "inputSchema": _schema(
             {
                 "trip_id": _TRIP_ID,
@@ -1657,7 +1847,8 @@ TOOLS: dict[str, dict[str, Any]] = {
     "sync_mental_model": {
         "description": (
             "Mental-Model Diff Synchronization (MMDS): compute minimal causal diff from last heard state, "
-            "emit a 2-number Conservation Beat (spent vs spendable left), and optionally save or compare named voice branches."
+            "emit a 2-number Conservation Beat (spent vs spendable left), and optionally save or compare named voice branches. "
+            "switch_branch with a name that was never saved is a NotFound error listing the branches that exist."
         ),
         "inputSchema": _schema(
             {
