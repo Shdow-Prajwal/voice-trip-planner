@@ -27,7 +27,7 @@ def _rpc(client: TestClient, name: str, arguments: dict) -> dict:
 
 def test_xray_page_and_live_state_reflect_ledger_and_rejections(env):
     with TestClient(app) as client:
-        page = client.get("/xray")
+        page = client.get("/xray?token=dev-token")
         assert page.status_code == 200
         assert "Judge Audit X-Ray" in page.text
         assert "Tamper" in page.text
@@ -118,6 +118,6 @@ def test_xray_transcript_endpoint_requires_auth_and_streams(env):
             headers=AUTH,
         )
         assert ok.status_code == 200
-        snap = client.get("/xray/state").json()
+        snap = client.get("/xray/state", headers=AUTH).json()
         assert snap["transcript"][-1]["speaker"] == "Traveler"
         assert snap["transcript"][-1]["text"] == "Plan Jaipur to Udaipur"

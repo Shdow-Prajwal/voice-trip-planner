@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import sqlite3
 import threading
 from pathlib import Path
@@ -42,11 +43,48 @@ def public_key_pem() -> str | None:
 _KEY_LOCK = threading.Lock()
 
 
+def _passphrase() -> bytes | None:
+    raw = config.KEY_PASSPHRASE
+    return raw.encode("utf-8") if raw else None
+
+
+def _write_private_key(private_key: rsa.RSAPrivateKey) -> None:
+    passphrase = _passphrase()
+    encryption = (
+        serialization.BestAvailableEncryption(passphrase)
+        if passphrase
+        else serialization.NoEncryption()
+    )
+    _private_key_path().write_bytes(
+        private_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=encryption,
+        )
+    )
+    # Best effort: keep the secret readable only by the service account.
+    try:
+        os.chmod(_private_key_path(), 0o600)
+    except OSError:
+        pass
+
+
 def _ensure_keys() -> tuple[rsa.RSAPrivateKey, str]:
     with _KEY_LOCK:
         config.ensure_dirs()
+        passphrase = _passphrase()
         if _private_key_path().exists():
-            private_key = serialization.load_pem_private_key(_private_key_path().read_bytes(), password=None)
+            raw = _private_key_path().read_bytes()
+            try:
+                private_key = serialization.load_pem_private_key(raw, password=passphrase)
+            except TypeError:
+                if passphrase is None:
+                    raise
+                # A key created before TRIP_KEY_PASSPHRASE was set is still
+                # unencrypted; load it and re-wrap it in place.
+                private_key = serialization.load_pem_private_key(raw, password=None)
+                assert isinstance(private_key, rsa.RSAPrivateKey)
+                _write_private_key(private_key)
             assert isinstance(private_key, rsa.RSAPrivateKey)
             public_pem_bytes = private_key.public_key().public_bytes(
                 encoding=serialization.Encoding.PEM, format=serialization.PublicFormat.SubjectPublicKeyInfo
@@ -56,13 +94,7 @@ def _ensure_keys() -> tuple[rsa.RSAPrivateKey, str]:
             public_pem = public_pem_bytes.decode()
         else:
             private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-            _private_key_path().write_bytes(
-                private_key.private_bytes(
-                    encoding=serialization.Encoding.PEM,
-                    format=serialization.PrivateFormat.PKCS8,
-                    encryption_algorithm=serialization.NoEncryption(),
-                )
-            )
+            _write_private_key(private_key)
             public_pem_bytes = private_key.public_key().public_bytes(
                 encoding=serialization.Encoding.PEM,
                 format=serialization.PublicFormat.SubjectPublicKeyInfo,

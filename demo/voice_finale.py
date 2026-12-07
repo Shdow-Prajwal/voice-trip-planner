@@ -79,6 +79,7 @@ def main(argv: list[str] | None = None) -> int:
         "TRIP_DB": str(workdir / "trip.db"),
         "TRIP_DATA_DIR": str(workdir / "data"),
         "TRIP_KEYS_DIR": str(workdir / "keys"),
+        "TRIP_API_TOKENS": "dev-token:traveler",
         "PYTHONPATH": str(ROOT),
     }
     log_path = workdir / "server.log"
@@ -104,9 +105,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         _wait(base, server=server, log_path=log_path)
-        print(f"Judge Audit X-Ray: {base}/xray", flush=True)
+        xray_url = f"{base}/xray?token=dev-token"
+        print(f"Judge Audit X-Ray: {xray_url}", flush=True)
         if args.open_xray:
-            webbrowser.open(f"{base}/xray")
+            webbrowser.open(xray_url)
         api = HttpApi(base_url=base, token="dev-token", user="traveler")
         brain = run(
             api,
@@ -150,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
         for label, passed in checks.items():
             print(f"  [{'PASS' if passed else 'FAIL'}] {label}")
         if args.keep_open:
-            input(f"\nX-Ray stays live at {base}/xray — press Enter to stop server...")
+            input(f"\nX-Ray stays live at {xray_url} — press Enter to stop server...")
         return 0 if all(checks.values()) else 1
     finally:
         server.terminate()

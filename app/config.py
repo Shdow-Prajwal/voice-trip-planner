@@ -30,6 +30,30 @@ APPROVAL_TTL_SECONDS = int(os.environ.get("APPROVAL_TTL_SECONDS", "180"))
 # How long a stored idempotency response is kept for replay protection.
 IDEMPOTENCY_RETENTION_HOURS = int(os.environ.get("IDEMPOTENCY_RETENTION_HOURS", "24"))
 
+# Edge request limits. A JSON-RPC / voice request has no legitimate reason to be
+# larger than this; the cap stops a small request from producing a huge echoed
+# response or tying up a worker while the body is read.
+MAX_BODY_BYTES = int(os.environ.get("TRIP_MAX_BODY_BYTES", str(1_000_000)))
+
+# Brute-force protection for spoken confirmations. Failed PIN / echo attempts are
+# counted per trip; after the limit the trip's money actions are locked for the
+# window. Approval-token requests are also rate limited per trip.
+APPROVAL_MAX_FAILURES = int(os.environ.get("APPROVAL_MAX_FAILURES", "5"))
+APPROVAL_LOCKOUT_SECONDS = int(os.environ.get("APPROVAL_LOCKOUT_SECONDS", "300"))
+APPROVAL_MAX_REQUESTS = int(os.environ.get("APPROVAL_MAX_REQUESTS", "60"))
+APPROVAL_REQUEST_WINDOW_SECONDS = int(os.environ.get("APPROVAL_REQUEST_WINDOW_SECONDS", "60"))
+
+# The UI cookie is a short-lived, HMAC-signed capability issued when a browser
+# opens /voice or /xray with a valid bearer/query token. It lets the screenless
+# orb and the judge dashboard call their own JSON endpoints without exposing a
+# bearer token in page JavaScript.
+UI_COOKIE_NAME = "trip_ui"
+UI_COOKIE_TTL_SECONDS = int(os.environ.get("TRIP_UI_COOKIE_TTL_SECONDS", str(8 * 3600)))
+
+# Optional passphrase for the RSA certificate signing key at rest. Empty keeps the
+# local demo key unencrypted; deployments should set this (or use a KMS).
+KEY_PASSPHRASE = os.environ.get("TRIP_KEY_PASSPHRASE", "")
+
 # Cancellation policy in basis points of the booked price (1 bp = 0.01%).
 # Basis points keep the whole money path in integers.
 PENALTY_BASIS_POINTS: dict[str, int] = {
@@ -80,8 +104,8 @@ CAPACITY_BY_KIND: dict[str, int] = {
 # --------------------------------------------------------------------------- #
 # Edge security & public hackathon mode
 # --------------------------------------------------------------------------- #
-# Bearer tokens, as "token:user_id" pairs. Override in production; the default
-# is a development token so a local demo runs without setup.
+# Bearer tokens, as "token:user_id" pairs. Set TRIP_API_TOKENS in production;
+# without it a per-process token is generated (see below).
 def _parse_tokens(raw: str) -> dict[str, str]:
     tokens: dict[str, str] = {}
     for part in raw.split(","):
@@ -94,10 +118,31 @@ def _parse_tokens(raw: str) -> dict[str, str]:
     return tokens
 
 
-API_TOKENS: dict[str, str] = _parse_tokens(os.environ.get("TRIP_API_TOKENS", "dev-token:traveler"))
+# A published default token is only a convenience for local development. When
+# TRIP_API_TOKENS is not set, a random token is generated for this process and
+# printed once to stderr; set TRIP_ALLOW_DEV_TOKEN=1 to opt into `dev-token`
+# explicitly (tests and the bundled demo launchers do this).
 PUBLIC_MCP = _env_flag("TRIP_PUBLIC_MCP", default=False)
 AUTH_REQUIRED = (not PUBLIC_MCP) and _env_flag("TRIP_AUTH_REQUIRED", default=True)
 XRAY_ENABLED = _env_flag("TRIP_XRAY_ENABLED", default=True)
+# Destructive demo reset. Off unless an operator explicitly opts in, so a
+# public MCP deployment cannot be wiped by any anonymous caller.
+ALLOW_DEMO_RESET = _env_flag("TRIP_ALLOW_DEMO_RESET", default=False)
+
+_raw_tokens = os.environ.get("TRIP_API_TOKENS")
+if _raw_tokens is None and _env_flag("TRIP_ALLOW_DEV_TOKEN", default=False):
+    _raw_tokens = "dev-token:traveler"
+if _raw_tokens is None and AUTH_REQUIRED:
+    import secrets as _secrets
+    import sys as _sys
+
+    _raw_tokens = f"tok_{_secrets.token_urlsafe(24)}:traveler"
+    print(
+        "[config] TRIP_API_TOKENS is not set; generated a per-process bearer token "
+        f"{_raw_tokens.split(':', 1)[0]!r}. Set TRIP_API_TOKENS to choose your own.",
+        file=_sys.stderr,
+    )
+API_TOKENS: dict[str, str] = _parse_tokens(_raw_tokens or "")
 
 # Exact origins allowed to call the HTTP surface. The MCP transport spec calls
 # for Origin validation to blunt DNS-rebinding attacks on local servers.

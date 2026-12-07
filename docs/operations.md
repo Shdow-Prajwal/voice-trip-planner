@@ -24,10 +24,12 @@ On Linux/macOS use `.venv/bin/python`. The app is headless: there is no UI, and
 | `/mcp` | GET, POST, DELETE | bearer (or none if `TRIP_PUBLIC_MCP=1`) | Streamable HTTP / JSON-RPC 2.0: `initialize`, `server/discover` (`2026-07-28`), `ping`, `prompts/*`, `resources/*`, `tools/list`, `tools/call`, batches, `GET` stream/info, `DELETE` session, PNA `OPTIONS` |
 | `/certificate/verify` | POST | none | Verify a signed certificate without speaking |
 | `/money/{trip_id}` | GET | bearer | Money summary for one trip (owner only) |
-| `/xray` | GET | none (Origin-checked) | Read-only Judge Audit X-Ray HTML dashboard (`VoiceSeal`, `TrapRadar`, `EchoSeal` tags) |
-| `/xray/state` | GET | none (Origin-checked) | JSON audit snapshot for `/xray` |
-| `/xray/stream` | GET | none (Origin-checked) | SSE live updates for `/xray` |
+| `/xray` | GET | none (Origin-checked; `?token=` mints a UI cookie) | Read-only Judge Audit X-Ray HTML dashboard (`VoiceSeal`, `TrapRadar`, `EchoSeal` tags) |
+| `/xray/state` | GET | bearer or signed UI cookie (none if `TRIP_PUBLIC_MCP=1`) | JSON audit snapshot for `/xray` |
+| `/xray/stream` | GET | bearer or signed UI cookie (none if `TRIP_PUBLIC_MCP=1`) | SSE live updates for `/xray` |
 | `/xray/transcript` | POST | bearer | Append a live voice turn (`Traveler`/`Agent`) to `/xray` |
+| `/voice` | GET | none (Origin-checked; `?token=` mints a UI cookie) | Screenless orb page |
+| `/voice/session`, `/voice/turn`, `/voice/tts` | POST | bearer or signed UI cookie (none if `TRIP_PUBLIC_MCP=1`) | Live voice session, turn, and TTS bridge |
 
 `/health` and `/certificate/verify` are public on purpose: one is a probe, the other
 is how a judge checks a receipt independently.
@@ -41,10 +43,20 @@ All are read once at import time by `app/config.py`.
 | `TRIP_DB` | `data/trip.db` | SQLite file. Point it at a temp path for a throwaway run. |
 | `TRIP_DATA_DIR` | `data/` | Where certificates and the rejected-action log are written. |
 | `TRIP_KEYS_DIR` | `keys/` | Where the RSA key pair is generated on first use. |
-| `TRIP_API_TOKENS` | `dev-token:traveler` | Comma-separated `token:user_id` pairs. Each token resolves to one principal. |
+| `TRIP_API_TOKENS` | generated | Comma-separated `token:user_id` pairs. When unset and auth is on, a random token is generated per process and printed to stderr. |
+| `TRIP_ALLOW_DEV_TOKEN` | `0` | `1` opts into the fixed `dev-token:traveler` convenience token when `TRIP_API_TOKENS` is unset. Never enable it on a shared server. |
 | `TRIP_AUTH_REQUIRED` | `1` | Set `0` to trust the caller (used by the interop test). Never do this in a shared environment unless `TRIP_PUBLIC_MCP=1` is intended. |
 | `TRIP_PUBLIC_MCP` | `0` | Set `1` for public cloud/judge MCP hosting: disables auth (`401`), enables CORS (`*` + `Mcp-Session-Id`), allows external origins, and raises default item capacity to `50` per day. |
 | `TRIP_XRAY_ENABLED` | `1` | Set `0` to disable `/xray`, `/xray/state`, and `/xray/stream`. |
+| `TRIP_ALLOW_DEMO_RESET` | `0` | `1` enables the destructive `reset_demo_data` tool. Leave off on public deployments so no anonymous caller can wipe the database. |
+| `TRIP_MAX_BODY_BYTES` | `1000000` | Request body cap; larger requests get `413` before parsing. |
+| `APPROVAL_MAX_FAILURES` | `5` | Failed PIN/EchoSeal attempts per trip before money actions are locked. |
+| `APPROVAL_LOCKOUT_SECONDS` | `300` | Lockout window after too many failed confirmation attempts. |
+| `APPROVAL_MAX_REQUESTS` | `60` | Approval-token requests allowed per trip per window. |
+| `APPROVAL_REQUEST_WINDOW_SECONDS` | `60` | Window for `APPROVAL_MAX_REQUESTS`. |
+| `TRIP_UI_COOKIE_TTL_SECONDS` | `28800` | Lifetime of the signed HttpOnly cookie minted by `/voice?token=` and `/xray?token=`. |
+| `TRIP_UI_SECRET` | random per process | Shared secret for signing UI cookies. Set it when running multiple uvicorn workers so any worker can verify a cookie minted by another. |
+| `TRIP_KEY_PASSPHRASE` | unset | Encrypts the RSA private key at rest with PKCS#8 best-available encryption. An existing unencrypted key is re-wrapped on next use. |
 | `TRIP_ALLOWED_ORIGINS` | localhost set | Extra exact browser origins, or `*` to allow any origin. `localhost`/`127.0.0.1` hosts are always allowed. |
 | `GEMINI_API_KEY` / `OPENROUTER_API_KEY` | unset | Enables `--llm` conversational mode in `agent.host` / `demo/stage.py`. |
 | `TRIP_LLM_PROVIDER` / `TRIP_LLM_MODEL` | `auto` / flash | Override LLM provider (`gemini`, `openrouter`, `openai`) or model slug. |
@@ -69,9 +81,9 @@ Files written at runtime:
 | `data/certificates/*.json` | `export_certificate` | no |
 | `keys/private_key.pem`, `keys/public_key.pem` | first `issue_certificate` | no, `*.pem` is git-ignored |
 
-The signing key is generated on first use and is **not** password protected. That is
-fine for a demo and wrong for a deployment: a real one belongs in a KMS, with the
-public key published out of band.
+The signing key is generated on first use. Set `TRIP_KEY_PASSPHRASE` to encrypt it at
+rest for a deployment; a real production key still belongs in a KMS, with the public
+key published out of band. The private key file is chmod `600` where the OS supports it.
 
 ## Checks before a demo
 
@@ -175,7 +187,7 @@ returns `{"valid": false}`.
 
 For public MCP judge testing without local tunnels or tokens, deploy with `TRIP_PUBLIC_MCP=1`:
 
-- **Auth-free & browser-safe**: `TRIP_PUBLIC_MCP=1` disables bearer auth (`401`), enables permissive CORS (`Access-Control-Allow-Origin: *`, `OPTIONS` preflight with `Access-Control-Allow-Private-Network: true`, `Mcp-Session-Id` exposed), supports `GET /mcp` and `DELETE /mcp` alongside `POST /mcp` (including `2026-07-28` `server/discover` wire metadata), enables stateless `search_*` calls without `trip_id`, defaults omitted `create_trip` `end_date`/`budget_rupees`, exposes `reset_demo_data`, and raises default daily capacity to `50`.
+- **Auth-free & browser-safe**: `TRIP_PUBLIC_MCP=1` disables bearer auth (`401`), enables permissive CORS (`Access-Control-Allow-Origin: *`, `OPTIONS` preflight with `Access-Control-Allow-Private-Network: true`, `Mcp-Session-Id` exposed), supports `GET /mcp` and `DELETE /mcp` alongside `POST /mcp` (including `2026-07-28` `server/discover` wire metadata), enables stateless `search_*` calls without `trip_id`, defaults omitted `create_trip` `end_date`/`budget_rupees`, exposes `reset_demo_data` only when `TRIP_ALLOW_DEMO_RESET=1`, and raises default daily capacity to `50`.
 - **Render Blueprint (`render.yaml`)**: Python web service (`plan: free`), runs `uvicorn app.main:app --host 0.0.0.0 --port $PORT`, health-checks `/health`, sets `TRIP_PUBLIC_MCP=1`, and stores SQLite/keys under `/tmp/voice-trip-data` and `/tmp/voice-trip-keys`.
 - **Docker (`Dockerfile`)**: Builds on `python:3.11-slim`, sets `TRIP_PUBLIC_MCP=1`, exposes port `8000`, and starts `uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}`.
 - **Procfile (`Procfile`)**: `web: TRIP_PUBLIC_MCP=${TRIP_PUBLIC_MCP:-1} uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}` for Heroku/Railway/Railpack runtimes.
@@ -184,4 +196,4 @@ For public MCP judge testing without local tunnels or tokens, deploy with `TRIP_
 
 1. Open `https://<your-host>/health` and confirm `"public_mcp": true`, `"auth_required": false`, `"tools": 33`, and `"ledger_ok": true`.
 2. Connect with MCP Inspector (`npx @modelcontextprotocol/inspector`) using Streamable HTTP URL `https://<your-host>/mcp` and no Authorization headers.
-3. Confirm `tools/list` returns all 33 tools (including `verify_spoken_claim`, `sync_mental_model`, `solve_disruption_salvage`, `execute_salvage_plan`), run a stateless `recommend_trip_packages` or `create_trip`, open `/xray` to watch `VoiceSeal`, `GlassEar TrapRadar`, and the Live MCP Wire Feed, and invoke `reset_demo_data` between tests.
+3. Confirm `tools/list` returns all 33 tools (including `verify_spoken_claim`, `sync_mental_model`, `solve_disruption_salvage`, `execute_salvage_plan`), run a stateless `recommend_trip_packages` or `create_trip`, open `/xray?token=dev-token` to watch `VoiceSeal`, `GlassEar TrapRadar`, and the Live MCP Wire Feed, and invoke `reset_demo_data` between tests with `TRIP_ALLOW_DEMO_RESET=1`.

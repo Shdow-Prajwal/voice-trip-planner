@@ -171,7 +171,8 @@ touching the ledger, approval gate or invariants.
 | `test_disruption_and_pin` | spoken Voice PIN enforcement, live disruption detection, atomic recovery saga |
 | `test_recommend` | deterministic flight comparison phrasing |
 | `test_mcp_interop` | the official `mcp` 2.3.0 SDK client, over real HTTP |
-| `test_public_mcp` | open `TRIP_PUBLIC_MCP=1` mode: no auth, CORS/PNA, `GET`/`DELETE /mcp`, stateless search, `reset_demo_data`, `mcp` 2.3.0 `2026-07-28` `discover()` |
+| `test_public_mcp` | open `TRIP_PUBLIC_MCP=1` mode: no auth, CORS/PNA, `GET`/`DELETE /mcp`, stateless search, opt-in `reset_demo_data`, `mcp` 2.3.0 `2026-07-28` `discover()` |
+| `test_security_hardening` | forged browser headers cannot waive voice auth; signed UI cookies; session ownership; authenticated `/xray` state; 413 body cap; PIN brute-force lockout; public wipe gate |
 | `test_judge_experience` | JSON floats, parameter aliases, `recommend_trip_packages`, `update_budget`, dry-run preview, hash chains, concurrent stress, full fuzz invariants |
 | `test_root_cause_fixes` | Wave 1 & 2 audit regressions: per-trip `verify_ledger`, read-only `xray.snapshot`, ownership/`trip_id` & `budget_paise` guards, legacy DB migration, zero-paise refunds, certificate statements & key regen, deferred-refund swap ceiling, MCP strictness/`ToolError.hint`/PNA/origins, PIN redaction, money/inventory/recommend edges, Brain & LLMBrain rollback/schemas |
 | `test_glass_ear_salvage_echo` | GlassEar (`VoiceSeal`, `canonical_equation`, `TrapRadar`, `verify_spoken_claim`), Joint Disruption Salvage (Tiers 1–3, simulated fault rollback, deferred-refund liquidity refusal), and Opt-In EchoSeal (`require_echo`, `preferences.echo_seal`, `TRIP_ECHO_SEAL=1`, twin-digit/homophone/parrot rejections, `6-Echo-`) |

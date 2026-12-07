@@ -29,11 +29,13 @@ corrections to that PRD, and the review response are in
 
 ```bash
 cd Desktop/voice-trip-planner
-.venv/Scripts/python.exe -m uvicorn app.main:app --port 8000
+TRIP_ALLOW_DEV_TOKEN=1 .venv/Scripts/python.exe -m uvicorn app.main:app --port 8000
 ```
 
-The MCP endpoint requires a bearer token. The development token is
-`dev-token` (principal `traveler`); override with `TRIP_API_TOKENS="token:user,..."`.
+The MCP endpoint requires a bearer token. Set `TRIP_API_TOKENS="token:user,..."`;
+without it the server generates a random per-process token and prints it once to
+stderr. For a fixed local token, set `TRIP_ALLOW_DEV_TOKEN=1` and use `dev-token`
+(principal `traveler`); the bundled demo launchers do this for you.
 
 ```bash
 curl http://127.0.0.1:8000/health
@@ -72,7 +74,9 @@ every balance, quote, approval token, and ledger invariant.
 For judges watching live, `GET /xray` serves a **read-only Judge Audit X-Ray**
 dashboard (budget partition bar, double-entry journal, approval tokens, saga log,
 blocked attacks, and a live RSA-2048 `+₹1` tamper verifier) while the traveler
-remains 100% screenless.
+remains 100% screenless. When auth is enabled, open `/xray?token=<bearer>` or
+`/voice?token=<bearer>` once: the valid token mints a short-lived signed HttpOnly
+cookie so the page's own JSON calls stay authenticated without a login screen.
 
 ## Tests
 
@@ -87,7 +91,7 @@ remains 100% screenless.
 not touch an existing database, point `TRIP_DB` elsewhere instead of deleting; see
 [`docs/operations.md`](docs/operations.md).
 
-129 tests. The finale pins every figure: committed **₹26,500**, fees **₹500**,
+148 tests. The finale pins every figure: committed **₹26,500**, fees **₹500**,
 spent **₹27,000**, refunds **₹29,500**, unallocated **₹13,000**, and
 `spent + unallocated = ₹40,000`.
 
@@ -112,7 +116,7 @@ spent **₹27,000**, refunds **₹29,500**, unallocated **₹13,000**, and
 | `test_disruption_and_pin` | spoken Voice PIN enforcement, live disruption detection, atomic recovery saga |
 | `test_recommend` | deterministic flight comparison phrasing (`more` vs `less`) |
 | `test_mcp_interop` | the official `mcp` 2.3.0 SDK client, over real HTTP |
-| `test_public_mcp` | open `TRIP_PUBLIC_MCP=1` mode: no auth, CORS/PNA, `GET`/`DELETE /mcp`, stateless search, `reset_demo_data`, live `mcp` 2.3.0 `2026-07-28` `discover()` |
+| `test_public_mcp` | open `TRIP_PUBLIC_MCP=1` mode: no auth, CORS/PNA, `GET`/`DELETE /mcp`, stateless search, opt-in `reset_demo_data`, live `mcp` 2.3.0 `2026-07-28` `discover()` |
 | `test_judge_experience` | JSON floats, aliases, multi-package solver, `update_budget`, dry-run preview, hash chains, concurrent stress, fuzz invariants |
 | `test_root_cause_fixes` | Wave 1 & 2 audit regressions: per-trip `verify_ledger`, read-only `xray.snapshot`, ownership/`budget_paise` guards, legacy DB migration, zero-paise refunds, certificate statements & key regen, deferred-refund swaps, MCP strictness/`ToolError.hint`/PNA/origins, PIN redaction, money/inventory/recommend edges, Brain & LLMBrain rollback/schemas |
 | `test_glass_ear_salvage_echo` | GlassEar (`VoiceSeal`, `canonical_equation`, `TrapRadar`, `verify_spoken_claim`), PROCL orthogonal confirmation locking, Smith-rule HDSS + causal closure stress replay, MMDS mental-model diffs & branches, Server-Direct readback, VAD barge-in, Joint Disruption Salvage, and Opt-In EchoSeal |
@@ -139,7 +143,7 @@ spent **₹27,000**, refunds **₹29,500**, unallocated **₹13,000**, and
 | `verify_spoken_claim` | none; GlassEar read-only auditor checking spoken spent/remaining/destination/fee/VoiceSeal claims against SQLite |
 | `sync_mental_model` | Mental-Model Diff Synchronization (MMDS): causal diff from last-heard state, 2-number Conservation Beat, and voice comparison branches |
 | `issue_certificate` / `export_certificate` / `verify_certificate` | none; signs / writes / checks |
-| `reset_demo_data` | resets trips, bookings, holds, staged salvage plans, mental models, and audit rows for clean judge demos |
+| `reset_demo_data` | resets trips, bookings, holds, staged salvage plans, mental models, and audit rows for clean judge demos; requires `TRIP_ALLOW_DEMO_RESET=1` |
 
 ## Voice Trust & Safety Layers
 
@@ -149,8 +153,11 @@ spent **₹27,000**, refunds **₹29,500**, unallocated **₹13,000**, and
 - **Joint Disruption Salvage & MMDS** (`app/saga.py` & `app/trust_voice.py`): stages atomic multi-leg recovery plans (`staged_plans` + `execute_salvage_plan`) and tracks acknowledged spoken snapshots (`mental_models` + `sync_mental_model`).
 
 `GET /money/{trip_id}` and `POST /certificate/verify` exist for judges who want to check
-the numbers without speaking. `/health` is public; everything else needs the bearer token
-by default (or set `TRIP_PUBLIC_MCP=1` for open public cloud hosting).
+the numbers without speaking. `/health` is public. With auth enabled, `/mcp`, `/tools`,
+`/money`, `/xray/state`, `/xray/stream`, and `/voice/*` require a bearer token; opening
+`/voice?token=<bearer>` or `/xray?token=<bearer>` exchanges it for a signed HttpOnly
+cookie so the page itself can call its JSON endpoints. Set `TRIP_PUBLIC_MCP=1` for open
+public cloud hosting.
 
 ## What "committed" means here
 

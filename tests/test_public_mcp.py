@@ -5,7 +5,7 @@ Covers:
 - External browser origins (`claude.ai`, MCP Inspector) allowed in public mode
 - Stateless discovery searches (`search_flights`/`hotels`/`activities` without `trip_id`)
 - Flexible `create_trip` defaults (omitted `end_date`/`budget`/`user_id` or custom `"Asha"`)
-- `reset_demo_data` works in public mode and stays blocked when auth is enabled
+- `reset_demo_data` works only with `TRIP_ALLOW_DEMO_RESET=1`, never by default
 - Full Sub-Theme 01 workflow driven by the official `mcp` SDK over HTTP with no token
 """
 
@@ -80,6 +80,7 @@ def test_public_mcp_mode_has_no_auth_no_origin_block_and_cors(env, monkeypatch):
 
 def test_stateless_search_flexible_create_trip_and_reset_demo_data(env, monkeypatch):
     monkeypatch.setattr(config, "PUBLIC_MCP", True)
+    monkeypatch.setattr(config, "ALLOW_DEMO_RESET", True)
     with TestClient(app) as client:
         # 1. Stateless discovery searches without trip_id
         flights = _rpc(
@@ -246,6 +247,7 @@ def test_official_mcp_sdk_public_mode_full_workflow(env):
         "TRIP_DATA_DIR": str(env / "data"),
         "TRIP_KEYS_DIR": str(env / "keys"),
         "TRIP_PUBLIC_MCP": "1",
+        "TRIP_ALLOW_DEMO_RESET": "1",
         "PYTHONPATH": str(ROOT),
     }
     proc = subprocess.Popen(

@@ -14,10 +14,15 @@ Security posture (plan D8):
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import html as html_lib
 import json
 import os
+import secrets
 import threading
+import time
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
@@ -72,29 +77,194 @@ def _principal_from(request: Request) -> tuple[str | None, JSONResponse | None]:
     return principal, None
 
 
-def _is_same_origin_ui(request: Request) -> bool:
-    """True for a fetch() issued by a page this server is serving.
+# --------------------------------------------------------------------------- #
+# Signed UI capability cookie
+# --------------------------------------------------------------------------- #
+# The screenless orb and the judge dashboard are served as static HTML but call
+# JSON endpoints of their own. A browser cannot attach a bearer token to those
+# calls, so opening the page with a valid token mints a short-lived, HMAC-signed,
+# HttpOnly cookie. The signature is what authenticates the caller; the cookie is
+# not present for a third party that never authenticated. `Origin` / `Sec-Fetch`
+# headers are deliberately not consulted for this decision.
+_UI_SECRET_ENV = (os.environ.get("TRIP_UI_SECRET") or "").strip()
+# A single process can use a random secret. Deployments with multiple workers must
+# set TRIP_UI_SECRET so every worker can verify the same cookie.
+_UI_SECRET = (
+    hashlib.sha256(_UI_SECRET_ENV.encode("utf-8")).digest()
+    if _UI_SECRET_ENV
+    else secrets.token_bytes(32)
+)
 
-    The `/voice` orb is served by this app but has no login screen, so a browser
-    cannot attach a bearer token to its calls. A same-origin call is therefore
-    trusted exactly like the page itself; every other caller still needs a token,
-    and cross-origin pages are already rejected by `_check_origin`.
+
+def _b64e(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64d(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def _sign_ui_cookie(principal: str) -> str:
+    payload = json.dumps(
+        {"p": principal, "exp": int(time.time()) + config.UI_COOKIE_TTL_SECONDS},
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    signature = hmac.new(_UI_SECRET, payload, hashlib.sha256).digest()
+    return f"{_b64e(payload)}.{_b64e(signature)}"
+
+
+def _ui_cookie_principal(request: Request) -> str | None:
+    raw = request.cookies.get(config.UI_COOKIE_NAME)
+    if not raw or "." not in raw:
+        return None
+    encoded_payload, encoded_signature = raw.split(".", 1)
+    try:
+        payload = _b64d(encoded_payload)
+        signature = _b64d(encoded_signature)
+    except Exception:
+        return None
+    expected = hmac.new(_UI_SECRET, payload, hashlib.sha256).digest()
+    if not hmac.compare_digest(signature, expected):
+        return None
+    try:
+        data = json.loads(payload)
+    except Exception:
+        return None
+    if int(data.get("exp") or 0) < int(time.time()):
+        return None
+    principal = data.get("p")
+    return principal if isinstance(principal, str) and principal else None
+
+
+def _set_ui_cookie(response: Response, request: Request, principal: str) -> None:
+    response.set_cookie(
+        config.UI_COOKIE_NAME,
+        _sign_ui_cookie(principal),
+        max_age=config.UI_COOKIE_TTL_SECONDS,
+        httponly=True,
+        samesite="strict",
+        secure=request.url.scheme == "https",
+        path="/",
+    )
+
+
+def _page_principal(request: Request) -> str | None:
+    """Principal for a page load: bearer header, `?token=`, or a valid cookie.
+
+    Never raises: a page may be served without a principal, but the JSON
+    endpoints it calls will then reject the request when auth is required.
     """
-    if (request.headers.get("sec-fetch-site") or "").strip().lower() == "same-origin":
-        return True
-    origin = (request.headers.get("origin") or "").strip().rstrip("/").lower()
-    host = (request.headers.get("host") or "").strip().lower()
-    if not origin or not host:
-        return False
-    return origin in (f"http://{host}", f"https://{host}")
+    header = request.headers.get("authorization")
+    if header:
+        principal, denial = _principal_from(request)
+        if denial is None:
+            return principal
+        return None
+    if not config.is_auth_required():
+        explicit = request.headers.get("x-principal")
+        return explicit if explicit else _ui_cookie_principal(request)
+    token = (request.query_params.get("token") or "").strip()
+    if token:
+        return config.API_TOKENS.get(token)
+    return _ui_cookie_principal(request)
+
+
+def _ui_principal(request: Request) -> tuple[str | None, JSONResponse | None]:
+    """Enforce an identity for a JSON endpoint that a browser page calls."""
+    if request.headers.get("authorization"):
+        # An explicitly supplied bearer token wins over a page cookie.
+        return _principal_from(request)
+    principal = _ui_cookie_principal(request)
+    if principal:
+        return principal, None
+    return _principal_from(request)
 
 
 def _voice_principal(request: Request) -> tuple[str | None, JSONResponse | None]:
-    """Bearer token if given, otherwise the implicit principal of the browser UI."""
-    principal, denial = _principal_from(request)
-    if denial is None or _is_same_origin_ui(request):
-        return principal, None
-    return principal, denial
+    """Bearer token or signed UI cookie; never a client-supplied Origin header."""
+    return _ui_principal(request)
+
+
+def _require_ui_principal(request: Request) -> tuple[str | None, JSONResponse | None]:
+    """Judge endpoints: open only in PUBLIC_MCP mode."""
+    if not config.is_auth_required():
+        return _principal_from(request)
+    return _ui_principal(request)
+
+
+class _BodyLimitMiddleware:
+    """Pure-ASGI body cap.
+
+    Buffering at the transport layer means a chunked body (no `Content-Length`)
+    is capped too, and an oversized request never reaches JSON parsing or tool
+    dispatch. A `BaseHTTPMiddleware` receive-wrapper was rejected because the
+    endpoint's `except Exception` around `request.json()` swallowed the abort and
+    turned it into a misleading `400`.
+    """
+
+    def __init__(self, app: Any, max_bytes: int) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = {key.lower(): value for key, value in scope.get("headers", [])}
+        declared = headers.get(b"content-length")
+        if declared is not None:
+            try:
+                size = int(declared)
+            except ValueError:
+                size = self.max_bytes + 1
+            if size > self.max_bytes:
+                await self._reject(send)
+                return
+
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message.get("type") != "http.request":
+                await self.app(scope, receive, send)
+                return
+            body.extend(message.get("body") or b"")
+            if len(body) > self.max_bytes:
+                await self._reject(send)
+                return
+            if not message.get("more_body", False):
+                break
+
+        replayed = False
+
+        async def replay() -> dict[str, Any]:
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": bytes(body), "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay, send)
+
+    async def _reject(self, send: Any) -> None:
+        payload = json.dumps(
+            {"error": "request body too large", "limit_bytes": self.max_bytes}
+        ).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 413,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(payload)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": payload})
+
+
+app.add_middleware(_BodyLimitMiddleware, max_bytes=config.MAX_BODY_BYTES)
 
 
 def _check_origin(request: Request) -> JSONResponse | None:
@@ -359,7 +529,11 @@ def xray_page(request: Request) -> HTMLResponse | JSONResponse:
         return denial
     if not config.XRAY_ENABLED:
         return JSONResponse({"error": "xray dashboard disabled"}, status_code=404)
-    return HTMLResponse(xray_ui.XRAY_HTML)
+    response = HTMLResponse(xray_ui.XRAY_HTML)
+    principal = _page_principal(request)
+    if principal:
+        _set_ui_cookie(response, request, principal)
+    return response
 
 
 @app.get("/xray/state", response_model=None)
@@ -369,6 +543,9 @@ def xray_state(request: Request, trip_id: str | None = None) -> JSONResponse:
         return denial
     if not config.XRAY_ENABLED:
         return JSONResponse({"error": "xray dashboard disabled"}, status_code=404)
+    _, denial = _require_ui_principal(request)
+    if denial:
+        return denial
     return JSONResponse(xray.snapshot(trip_id=trip_id))
 
 
@@ -403,6 +580,9 @@ async def xray_stream(
         return denial
     if not config.XRAY_ENABLED:
         return JSONResponse({"error": "xray dashboard disabled"}, status_code=404)
+    _, denial = _require_ui_principal(request)
+    if denial:
+        return denial
 
     async def events() -> AsyncIterator[str]:
         last_fp = ""
@@ -434,7 +614,17 @@ def voice_page(request: Request) -> HTMLResponse | JSONResponse:
     denial = _check_origin(request)
     if denial:
         return denial
-    return HTMLResponse(voice_ui.VOICE_HTML)
+    response = HTMLResponse(
+        voice_ui.VOICE_HTML,
+        # The orb is one mutable page; never let a browser keep an older script.
+        headers={"Cache-Control": "no-store, max-age=0"},
+    )
+    # Open the page with `?token=<bearer>` once; the signed HttpOnly cookie then
+    # authorises the orb's own /voice/* calls without a login screen.
+    principal = _page_principal(request)
+    if principal:
+        _set_ui_cookie(response, request, principal)
+    return response
 
 
 @app.post("/voice/session", response_model=None)

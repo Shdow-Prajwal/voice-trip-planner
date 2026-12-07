@@ -21,10 +21,12 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
+import time
 from typing import Any
 
 from . import bookings, config, db, inventory, saga, trips, trust_voice
-from .errors import InvalidInput, NotApproved, NotFound
+from .errors import InvalidInput, NotApproved, NotFound, ToolError
 from .money import format_inr_short
 
 # action -> (kind, target is a booking, a quote, or a staged plan)
@@ -41,6 +43,77 @@ ACTIONS: dict[str, tuple[str, str]] = {
 }
 
 _ENTITY_STOPWORDS = {"the", "and", "for", "with", "hotel", "inn", "resort", "grand", "palace", "city", "tour", "day"}
+
+# In-process brute-force state. A failed spoken PIN/echo attempt is recorded here
+# (not in the database) so the rejection survives the transaction rollback that
+# discards the action itself. A trip that exceeds the failure budget is locked for
+# the configured window even if a correct PIN is later supplied.
+_ATTEMPT_LOCK = threading.Lock()
+_FAILED_ATTEMPTS: dict[str, list[float]] = {}
+_REQUEST_TIMES: dict[str, list[float]] = {}
+_MAX_TRACKED_TRIPS = 4096
+
+
+def _evict_if_needed(tracked: dict[str, list[float]], trip_id: str) -> None:
+    if trip_id not in tracked and len(tracked) >= _MAX_TRACKED_TRIPS:
+        tracked.pop(next(iter(tracked)), None)
+
+
+def _within_window(stamps: list[float], now: float, window: float) -> list[float]:
+    return [stamp for stamp in stamps if now - stamp < window]
+
+
+def _lockout_remaining(trip_id: str) -> int:
+    now = time.monotonic()
+    window = float(config.APPROVAL_LOCKOUT_SECONDS)
+    with _ATTEMPT_LOCK:
+        stamps = _within_window(_FAILED_ATTEMPTS.get(trip_id, []), now, window)
+        if stamps:
+            _FAILED_ATTEMPTS[trip_id] = stamps
+        else:
+            _FAILED_ATTEMPTS.pop(trip_id, None)
+        if len(stamps) < config.APPROVAL_MAX_FAILURES:
+            return 0
+        return max(1, int(window - (now - stamps[0])))
+
+
+def _record_failure(trip_id: str) -> None:
+    now = time.monotonic()
+    window = float(config.APPROVAL_LOCKOUT_SECONDS)
+    with _ATTEMPT_LOCK:
+        _evict_if_needed(_FAILED_ATTEMPTS, trip_id)
+        stamps = _within_window(_FAILED_ATTEMPTS.get(trip_id, []), now, window)
+        stamps.append(now)
+        _FAILED_ATTEMPTS[trip_id] = stamps
+
+
+def _clear_failures(trip_id: str) -> None:
+    with _ATTEMPT_LOCK:
+        _FAILED_ATTEMPTS.pop(trip_id, None)
+
+
+def _request_throttle_remaining(trip_id: str) -> int:
+    now = time.monotonic()
+    window = float(config.APPROVAL_REQUEST_WINDOW_SECONDS)
+    with _ATTEMPT_LOCK:
+        stamps = _within_window(_REQUEST_TIMES.get(trip_id, []), now, window)
+        if stamps:
+            _REQUEST_TIMES[trip_id] = stamps
+        else:
+            _REQUEST_TIMES.pop(trip_id, None)
+        if len(stamps) < config.APPROVAL_MAX_REQUESTS:
+            return 0
+        return max(1, int(window - (now - stamps[0])))
+
+
+def _record_request(trip_id: str) -> None:
+    now = time.monotonic()
+    window = float(config.APPROVAL_REQUEST_WINDOW_SECONDS)
+    with _ATTEMPT_LOCK:
+        _evict_if_needed(_REQUEST_TIMES, trip_id)
+        stamps = _within_window(_REQUEST_TIMES.get(trip_id, []), now, window)
+        stamps.append(now)
+        _REQUEST_TIMES[trip_id] = stamps
 
 
 def _when(stamp: str | None) -> str:
@@ -185,6 +258,21 @@ def request(
 ) -> dict[str, Any]:
     trip = trips.get_trip(conn, trip_id)
     bookings.expire_holds(conn, trip_id)
+    locked_for = _lockout_remaining(trip_id)
+    if locked_for:
+        raise NotApproved(
+            "too many failed confirmation attempts on this trip; money actions are temporarily locked",
+            retry_after_seconds=locked_for,
+            trip_id=trip_id,
+        )
+    throttled_for = _request_throttle_remaining(trip_id)
+    if throttled_for:
+        raise NotApproved(
+            "too many approval requests for this trip; slow down and try again shortly",
+            retry_after_seconds=throttled_for,
+            trip_id=trip_id,
+        )
+    _record_request(trip_id)
     if action not in ACTIONS:
         raise InvalidInput(
             f"unknown action {action!r}",
@@ -391,6 +479,13 @@ def require(
     spoken_echo: str | None = None,
 ) -> dict[str, Any]:
     """Consume a token, or refuse the action. Never adjusts the amount to fit."""
+    locked_for = _lockout_remaining(trip_id)
+    if locked_for:
+        raise NotApproved(
+            "too many failed confirmation attempts on this trip; money actions are temporarily locked",
+            retry_after_seconds=locked_for,
+            trip_id=trip_id,
+        )
     if not token:
         raise NotApproved(
             "that action needs an explicit yes bound to the exact price first",
@@ -446,6 +541,7 @@ def require(
                 target_id=target_id,
             )
         if not trips.verify_voice_pin(conn, trip_id, voice_pin):
+            _record_failure(trip_id)
             raise NotApproved(
                 "incorrect voice PIN; no money was moved",
                 hint="ask the traveler to repeat their voice PIN",
@@ -460,14 +556,21 @@ def require(
     requires_procl = bool(echo_spec.get("requires_procl"))
     has_echo_input = spoken_echo is not None and str(spoken_echo).strip() != ""
     if requires_echo or requires_procl or has_echo_input:
-        trust_voice.verify_spoken_echo(
-            spoken_echo,
-            echo_spec=echo_spec,
-            action=action,
-            requires_echo=requires_echo,
-            requires_procl=requires_procl,
-        )
+        try:
+            trust_voice.verify_spoken_echo(
+                spoken_echo,
+                echo_spec=echo_spec,
+                action=action,
+                requires_echo=requires_echo,
+                requires_procl=requires_procl,
+            )
+        except ToolError:
+            # A mismatched echo is a guess at the spoken secret; count it just
+            # like a wrong PIN so repeated attempts cannot be ground out.
+            _record_failure(trip_id)
+            raise
 
     conn.execute("UPDATE approvals SET consumed_at = ? WHERE id = ?", (db.utcnow(), token))
     db.audit("approval.consumed", trip_id=trip_id, action=action, token=token)
+    _clear_failures(trip_id)
     return dict(row)

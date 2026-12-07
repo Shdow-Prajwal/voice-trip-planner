@@ -546,21 +546,43 @@ VOICE_HTML = r"""<!DOCTYPE html>
         resolve();
         return;
       }
-      const utter = new SpeechSynthesisUtterance(text);
-      const v = pickConsistentVoice();
-      if (v) utter.voice = v;
-      utter.rate = 1.02;
-      utter.onend = () => resolve();
-      utter.onerror = () => resolve();
-      window.speechSynthesis.speak(utter);
+      let done = false;
+      let watchdog = null;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (watchdog) clearTimeout(watchdog);
+        resolve();
+      };
+      // Some engines never fire onend (paused synthesis, no installed voices), so a
+      // greeting must never hang the session waiting for it.
+      watchdog = setTimeout(finish, Math.max(4000, text.length * 95 + 2500));
+      try {
+        const utter = new SpeechSynthesisUtterance(text);
+        const v = pickConsistentVoice();
+        if (v) utter.voice = v;
+        utter.rate = 1.02;
+        utter.onend = finish;
+        utter.onerror = finish;
+        window.speechSynthesis.speak(utter);
+      } catch (err) {
+        console.warn("[voice] speechSynthesis failed:", err);
+        finish();
+      }
     });
   }
 
   async function playAudioB64(b64, epoch) {
-    if (!audioCtx || epoch !== playbackEpoch) return;
+    if (epoch !== playbackEpoch) return;
+    if (!audioCtx) throw new Error("no audio context");
     console.log("[voice] playAudioB64 start, audioCtx.state:", audioCtx.state);
-    if (audioCtx.state === "suspended") {
+    if (audioCtx.state !== "running") {
       try { await audioCtx.resume(); } catch (_) {}
+    }
+    if (audioCtx.state !== "running") {
+      // A blocked output device would queue the buffer forever; let the caller fall
+      // back to Web Speech instead of stalling the orb in "speaking".
+      throw new Error("audio context is " + audioCtx.state);
     }
     const raw = atob(b64);
     console.log("[voice] decoded base64, raw length:", raw.length);
@@ -571,6 +593,14 @@ VOICE_HTML = r"""<!DOCTYPE html>
       console.log("[voice] decodeAudioData OK, duration:", decoded.duration, "sampleRate:", decoded.sampleRate, "channels:", decoded.numberOfChannels);
       if (epoch !== playbackEpoch) return;
       await new Promise((resolve) => {
+        let done = false;
+        let watchdog = null;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          if (watchdog) clearTimeout(watchdog);
+          resolve();
+        };
         const src = audioCtx.createBufferSource();
         src.buffer = decoded;
         if (!outAnalyser) {
@@ -583,12 +613,18 @@ VOICE_HTML = r"""<!DOCTYPE html>
         src.onended = () => {
           if (currentAudioSrc === src) currentAudioSrc = null;
           console.log("[voice] playback ended");
-          resolve();
+          finish();
         };
+        // BufferSource.onended never fires if the graph is interrupted; release anyway.
+        watchdog = setTimeout(() => {
+          console.warn("[voice] playback watchdog fired");
+          try { src.stop(); } catch (_) {}
+          finish();
+        }, Math.max(2500, decoded.duration * 1000 + 1500));
         src.start(0);
       });
     } catch (e) {
-      console.error("[voice] decodeAudioData failed:", e);
+      console.error("[voice] audio playback failed:", e);
       throw e;
     }
   }
@@ -633,7 +669,16 @@ VOICE_HTML = r"""<!DOCTYPE html>
 
     if (preloadedB64) {
       console.log("[voice] speakChunks: playing preloaded greeting audio");
-      await playAudioB64(preloadedB64, myEpoch);
+      try {
+        await playAudioB64(preloadedB64, myEpoch);
+      } catch (err) {
+        console.warn("[voice] preloaded greeting failed, using web speech:", err);
+        preferWebSpeech = true;
+        for (const ch of chunks) {
+          if (!active || myEpoch !== playbackEpoch) break;
+          await speakWebSpeech(ch, myEpoch);
+        }
+      }
       if (myEpoch === playbackEpoch && active) setOrbState("listening");
       return;
     }
@@ -646,7 +691,13 @@ VOICE_HTML = r"""<!DOCTYPE html>
       const b64 = preferWebSpeech ? null : await fetchTtsChunk(chunks[i], myEpoch);
       if (!active || myEpoch !== playbackEpoch) break;
       if (b64) {
-        await playAudioB64(b64, myEpoch);
+        try {
+          await playAudioB64(b64, myEpoch);
+        } catch (err) {
+          console.warn("[voice] TTS audio failed, using web speech:", err);
+          preferWebSpeech = true;
+          await speakWebSpeech(chunks[i], myEpoch);
+        }
       } else {
         // Lock fallback voice consistently so gender/timbre does not flip back and forth.
         preferWebSpeech = true;
@@ -845,25 +896,43 @@ VOICE_HTML = r"""<!DOCTYPE html>
     try {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       audioCtx = new AudioCtx();
-      if (audioCtx.state === "suspended") await audioCtx.resume();
+      if (audioCtx.state === "suspended") {
+        try { await audioCtx.resume(); } catch (_) {}
+      }
+    } catch (err) {
+      // No AudioContext must not abort the session; mic capture and Web Speech can
+      // still run, and the greeting simply falls back to speech synthesis.
+      console.warn("[voice] audio context unavailable:", err);
+      audioCtx = null;
+    }
 
+    let sData = null;
+    try {
       const sResp = await fetch("/voice/session", { method: "POST" });
       if (!sResp.ok) throw new Error("session failed: HTTP " + sResp.status);
-      const sData = await sResp.json();
-      sessionId = sData.session_id;
-      hasGeminiStt = !!sData.has_gemini_stt;
-      hasGeminiTts = !!sData.has_gemini_tts;
-
-      // Mic stream will be started by setOrbState("listening") after greeting or immediately.
-
-      if (sData.chunks && sData.chunks.length) {
-        await speakChunks(sData.chunks, false, sData.greeting_audio_b64 || null);
-      } else {
-        setOrbState("listening");
-      }
+      sData = await sResp.json();
     } catch (err) {
       console.error("[voice] startSession failed:", err);
       await endSession();
+      return;
+    }
+
+    sessionId = sData.session_id;
+    hasGeminiStt = !!sData.has_gemini_stt;
+    hasGeminiTts = !!sData.has_gemini_tts;
+
+    // A greeting playback problem (decode, output device, TTS quota) must never end
+    // the session: speakChunks falls back to Web Speech, and we always continue to
+    // listening so the traveler can talk.
+    try {
+      if (sData.chunks && sData.chunks.length) {
+        await speakChunks(sData.chunks, false, sData.greeting_audio_b64 || null);
+      }
+    } catch (err) {
+      console.warn("[voice] greeting failed; continuing to listen:", err);
+    }
+    if (active && orbState !== "listening") {
+      setOrbState("listening");
     }
   }
 

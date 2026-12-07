@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+# Tests use a known token; the library itself no longer ships a default secret.
+os.environ.setdefault("TRIP_API_TOKENS", "dev-token:traveler")
 
 from app import config, db, faults, xray  # noqa: E402
 

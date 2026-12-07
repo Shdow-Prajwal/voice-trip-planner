@@ -96,7 +96,7 @@ def test_glass_ear_voice_seal_canonical_equation_and_xray_sync(env, monkeypatch)
     assert apr["voice_seal"] != conf["voice_seal"]  # hash chain advanced on confirm
 
     with TestClient(app) as client:
-        snap = client.get(f"/xray/state?trip_id={tid}").json()
+        snap = client.get(f"/xray/state?trip_id={tid}&token=dev-token").json()
     assert snap["active"]["voice_seal"] == led["voice_seal"]
     assert snap["active"]["spoken_equation"] == led["spoken_equation"]
     assert "VoiceSeal" in xray_ui.XRAY_HTML and "TrapRadar" in xray_ui.XRAY_HTML
@@ -546,7 +546,8 @@ def test_hdss_schedule_and_causal_closure_stress_replay(env):
     assert scarce["hdss_schedule"][0]["item_id"] == "LAST1"
 
 
-def test_mmds_mental_model_diff_and_voice_branches(env):
+def test_mmds_mental_model_diff_and_voice_branches(env, monkeypatch):
+    monkeypatch.setattr(config, "ALLOW_DEMO_RESET", True)
     tid = _trip(origin="DEL", destination="BOM", start_date="2026-05-01", end_date="2026-05-04", budget="40000")["trip_id"]
     m1 = tools.call_tool("sync_mental_model", {"trip_id": tid})
     assert m1["version"] == 1

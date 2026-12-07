@@ -116,6 +116,7 @@ def main(argv: list[str] | None = None) -> int:
         "TRIP_DB": str(workdir / "trip.db"),
         "TRIP_DATA_DIR": str(workdir / "data"),
         "TRIP_KEYS_DIR": str(workdir / "keys"),
+        "TRIP_API_TOKENS": "dev-token:traveler",
         "PYTHONPATH": str(ROOT),
     }
 
@@ -142,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         _wait(base, server=server, log_path=log_path)
-        xray_url = f"{base}/xray"
+        xray_url = f"{base}/xray?token=dev-token"
         use_llm = True if args.llm else (False if args.no_llm else _should_auto_llm())
         print(f"MCP Server        : {base}/mcp", flush=True)
         print(f"Judge Audit X-Ray : {xray_url}", flush=True)

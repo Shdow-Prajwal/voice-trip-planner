@@ -126,7 +126,10 @@ def _get_session(session_id: str, *, principal: str | None) -> _LiveSession | No
         sess = _SESSIONS.get(session_id)
         if sess is None:
             return None
-        if principal is not None and sess.principal is not None and sess.principal != principal:
+        # Exact binding: a session created anonymously is only reachable by an
+        # anonymous caller, and a named session only by that principal. Never let
+        # a missing caller identity inherit access to someone else's session.
+        if sess.principal != principal:
             return None
         _SESSIONS.move_to_end(session_id)
         return sess
@@ -137,7 +140,7 @@ def delete_session(session_id: str, *, principal: str | None = None) -> bool:
         sess = _SESSIONS.get(session_id)
         if sess is None:
             return False
-        if principal is not None and sess.principal is not None and sess.principal != principal:
+        if sess.principal != principal:
             return False
         sess.closed = True
         _SESSIONS.pop(session_id, None)

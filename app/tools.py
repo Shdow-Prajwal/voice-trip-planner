@@ -604,6 +604,12 @@ def _set_voice_pin(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, 
 
 
 def _reset_demo_data(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    # Checked here, not in `_assert_owns`, because public-mode calls have no
+    # principal and would otherwise skip ownership checks entirely.
+    if not config.ALLOW_DEMO_RESET:
+        raise Unauthorized(
+            "reset_demo_data is disabled; set TRIP_ALLOW_DEMO_RESET=1 to enable it"
+        )
     for table in (
         "postings",
         "entries",
@@ -1683,8 +1689,6 @@ def _assert_owns(
     conn: sqlite3.Connection, name: str, args: dict[str, Any], principal: str
 ) -> None:
     """A bearer token may only touch its own trips, and may only plan for itself."""
-    if name == "reset_demo_data" and config.is_auth_required():
-        raise Unauthorized("reset_demo_data is disabled while authentication is enabled")
     if name == "create_trip":
         requested = args.get("user_id") or args.get("traveler_name") or args.get("traveller_name")
         if requested is None:

@@ -668,6 +668,7 @@ def test_agent_brain_llm_rollback_schemas_and_voice_wav(env, monkeypatch):
     assert gb._gemini_contents == []
 
     monkeypatch.setattr(config, "PUBLIC_MCP", True)
+    monkeypatch.setattr(config, "ALLOW_DEMO_RESET", True)
     rb = LLMBrain(
         InProcessApi(user="anna"),
         provider="openrouter",

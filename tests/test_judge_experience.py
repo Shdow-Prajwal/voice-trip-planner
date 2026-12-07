@@ -458,6 +458,7 @@ def test_live_public_uvicorn_concurrent_stress_and_full_sdk_journey(env):
         "TRIP_DATA_DIR": str(env / "data"),
         "TRIP_KEYS_DIR": str(env / "keys"),
         "TRIP_PUBLIC_MCP": "1",
+        "TRIP_ALLOW_DEMO_RESET": "1",
         "PYTHONPATH": str(ROOT),
     }
     proc = subprocess.Popen(

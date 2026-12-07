@@ -515,13 +515,20 @@ def test_voice_orb_ui_and_live_session_endpoints(env, monkeypatch):
         assert client.get("/voice", headers={"Origin": "https://evil.example"}).status_code == 403
         assert client.post("/voice/session").status_code == 401
 
-        # The orb page is served by this app and cannot attach a bearer token, so its
-        # own same-origin calls are trusted like the page is; anything else is not.
+        # Origin is attacker-controlled, so forged same-origin headers must not
+        # waive auth. A real bearer token (or a cookie minted from one) is required.
         ui = {"Origin": "http://127.0.0.1:8000", "Host": "127.0.0.1:8000"}
         assert client.post("/voice/session", headers={**ui, "Origin": "http://evil.example"}).status_code == 403
-        ui_sess = client.post("/voice/session", headers=ui)
+        assert client.post("/voice/session", headers=ui).status_code == 401
+        assert client.post("/voice/session", headers={"Sec-Fetch-Site": "same-origin"}).status_code == 401
+
+        # Opening the orb with a valid query token mints the signed UI cookie that
+        # its own /voice/* calls then carry.
+        assert client.get("/voice?token=dev-token").status_code == 200
+        ui_sess = client.post("/voice/session")
         assert ui_sess.status_code == 200
-        assert voice_web.delete_session(ui_sess.json()["session_id"]) is True
+        ui_sid = ui_sess.json()["session_id"]
+        assert client.delete(f"/voice/session/{ui_sid}").status_code == 200
 
         auth = {"Authorization": "Bearer dev-token"}
         sess = client.post("/voice/session", headers=auth)
