@@ -352,7 +352,7 @@ def test_echo_seal_opt_in_triggers_rejections_and_valid_readbacks(env, monkeypat
     hv = tools.call_tool("hold_flight", {"trip_id": t_echo, "quote_id": vk["quote_id"]})
     ap_e = tools.call_tool("request_approval", {"trip_id": t_echo, "action": "confirm_flight", "target_id": hv["booking_id"]})
     assert ap_e["requires_echo"] is True
-    assert "one-three thousand" in ap_e["phrase"]
+    assert "thirteen thousand, not thirty thousand" in ap_e["phrase"]
     assert "Goa, West Coast (G-O-I)" in ap_e["phrase"]
 
     bad_echoes = [
@@ -395,7 +395,7 @@ def test_echo_seal_opt_in_triggers_rejections_and_valid_readbacks(env, monkeypat
     hsun = tools.call_tool("hold_hotel", {"trip_id": t_req, "quote_id": sun["quote_id"]})
     ap_sun = tools.call_tool("request_approval", {"trip_id": t_req, "action": "confirm_hotel", "target_id": hsun["booking_id"], "require_echo": True})
     assert ap_sun["requires_echo"] is True
-    assert "one-five thousand" in ap_sun["phrase"]
+    assert "fifteen thousand, not fifty thousand" in ap_sun["phrase"]
     with pytest.raises(NotApproved) as exc_twin_15:
         tools.call_tool(
             "confirm_hotel",

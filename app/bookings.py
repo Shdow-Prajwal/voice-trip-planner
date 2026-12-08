@@ -225,6 +225,11 @@ def confirm(conn: sqlite3.Connection, *, trip_id: str, booking_id: str) -> dict[
     trips.refresh_status(conn, trip_id)
 
     view = _view(get_booking(conn, trip_id, booking_id))
+    # The stored details snapshot was taken before the hold reserved a seat, so
+    # its capacity counters are stale here. Re-read live availability.
+    capacity_item = json.loads(row["details"] or "{}")
+    if capacity_item:
+        view.update(capacity.availability(conn, capacity_item))
     seal, eq, footer = trust_voice.seal_footer(conn, trip_id)
     traps = trust_voice.scan_traps(conn, trip_id)
     view["voice_seal"] = seal

@@ -46,8 +46,13 @@ INSTRUCTIONS = (
     "rupees from tool results only. "
     "Time limits: holds expire after 300 s, quotes after 900 s, approval tokens after 180 s, "
     "and staged salvage plans after 300 s. "
+    "Response fields `trap_flags` (advisory risk clauses), `pareto_ids`, `hdss_schedule`, and "
+    "`stress_replay` are informational and never change the booking contract; `spoken` always "
+    "carries the sentence to read to the traveler. "
     "reset_demo_data only works when the operator started the server with TRIP_ALLOW_DEMO_RESET=1; "
-    "otherwise it returns Unauthorized and the demo cannot be wiped by a caller."
+    "otherwise it returns Unauthorized and the demo cannot be wiped by a caller. "
+    "This server is stateless: initialize issues an Mcp-Session-Id, calls without one are accepted, "
+    "and a presented session id is validated and bound to the caller."
 )
 
 
@@ -105,7 +110,10 @@ def _resources(principal: str | None) -> list[dict[str, Any]]:
             {
                 "uri": "trip://xray/snapshot",
                 "name": "Judge Audit X-Ray Snapshot",
-                "description": "Live read-only snapshot of trips, ledger verification, rejected attacks, and certificates.",
+                "description": (
+                    "Live read-only snapshot of trips, ledger verification, rejected attacks, and "
+                    "certificates; scoped to the caller when an identity is presented."
+                ),
                 "mimeType": "application/json",
             }
         )
@@ -305,11 +313,15 @@ def handle(message: dict[str, Any], principal: str | None = None) -> dict[str, A
                 },
             )
         if uri == "trip://xray/snapshot":
-            if principal is None and not config.XRAY_GLOBAL:
+            # MCP has no x-principal header. In public/no-auth mode this resource
+            # is advertised and must therefore be readable by an ordinary MCP
+            # client; with an identity it stays scoped to that traveller. Only
+            # an auth-required deployment without a principal is refused.
+            if principal is None and not config.XRAY_GLOBAL and config.is_auth_required():
                 return _error(
                     request_id,
                     -32001,
-                    "an identity is required to read the x-ray snapshot; send x-principal "
+                    "an identity is required to read the x-ray snapshot; authenticate "
                     "so the snapshot can be scoped to your trips",
                 )
             return _result(
@@ -339,6 +351,15 @@ def handle(message: dict[str, Any], principal: str | None = None) -> dict[str, A
         name = params.get("name")
         if not isinstance(name, str) or not name:
             return _error(request_id, -32602, "params.name is required")
+        if name not in tools.TOOLS:
+            # An unknown tool is a protocol-level miss, not a tool that ran and
+            # failed: -32601 is what an MCP client can branch on.
+            return _error(
+                request_id,
+                -32601,
+                f"unknown tool: {name}",
+                {"unknownTool": name, "knownTools": sorted(tools.TOOLS)},
+            )
         raw_args = params.get("arguments")
         try:
             if raw_args is not None and not isinstance(raw_args, dict):

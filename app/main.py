@@ -323,6 +323,25 @@ def _check_origin(request: Request) -> JSONResponse | None:
     return None
 
 
+def _check_protocol_header(request: Request) -> JSONResponse | None:
+    """An advertised MCP-Protocol-Version must be one this server implements."""
+    presented = (request.headers.get("mcp-protocol-version") or "").strip()
+    if not presented or presented in mcp.SUPPORTED_PROTOCOL_VERSIONS:
+        return None
+    return JSONResponse(
+        {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {
+                "code": -32000,
+                "message": f"unsupported MCP-Protocol-Version: {presented}",
+                "data": {"supportedVersions": list(mcp.SUPPORTED_PROTOCOL_VERSIONS)},
+            },
+        },
+        status_code=400,
+    )
+
+
 def _cors_headers(request: Request) -> dict[str, str]:
     origin = request.headers.get("origin")
     pna_requested = (
@@ -396,6 +415,9 @@ async def mcp_get_endpoint(request: Request, once: bool = False) -> JSONResponse
     denial = _check_origin(request)
     if denial:
         return denial
+    denial = _check_protocol_header(request)
+    if denial:
+        return denial
     _, denial = _principal_from(request)
     if denial:
         return denial
@@ -419,6 +441,9 @@ async def mcp_get_endpoint(request: Request, once: bool = False) -> JSONResponse
 @app.delete("/mcp", response_model=None)
 def mcp_delete_endpoint(request: Request) -> JSONResponse:
     denial = _check_origin(request)
+    if denial:
+        return denial
+    denial = _check_protocol_header(request)
     if denial:
         return denial
     principal, denial = _principal_from(request)
@@ -453,6 +478,9 @@ def _remember_mcp_session(session_id: str, principal: str | None) -> None:
 @app.post("/mcp", response_model=None)
 async def mcp_endpoint(request: Request) -> JSONResponse | StreamingResponse | Response:
     denial = _check_origin(request)
+    if denial:
+        return denial
+    denial = _check_protocol_header(request)
     if denial:
         return denial
     principal, denial = _principal_from(request)

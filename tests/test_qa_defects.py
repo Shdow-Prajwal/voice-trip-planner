@@ -136,8 +136,14 @@ def test_phonetic_amount_uses_words_not_digit_soup(env):
     assert "seventeen thousand five hundred" in spoken
     assert "500" not in spoken.split("(", 1)[1]
 
-    # Whole twin magnitudes still get the digit-spelled disambiguation.
-    assert "one-seven thousand" in trust_voice.phonetic_amount(1_700_000)
+    # Whole twin magnitudes are disambiguated with spoken words, not digits: a
+    # TTS must read 17,000 back as seventeen thousand, and the contrast names
+    # the magnitude it is not.
+    twin = trust_voice.phonetic_amount(1_700_000)
+    assert "seventeen thousand, not seventy thousand" in twin
+    assert "one-seven" not in twin
+    eighteens = trust_voice.phonetic_amount(1_800_000)
+    assert "eighteen thousand, not eighty thousand" in eighteens
     small = trust_voice.phonetic_amount(150_000)
     assert "five hundred" in small and "1500" not in small.split("(", 1)[1]
 

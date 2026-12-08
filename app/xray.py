@@ -255,8 +255,9 @@ def snapshot(trip_id: str | None = None, principal: str | None = None) -> dict[s
 
     With a `principal`, the snapshot contains only that traveller's trips,
     audit rows, transcript and wire feed. `principal=None` is the operator view
-    used by local tools and tests; the HTTP layer never reaches it without an
-    identity unless TRIP_XRAY_GLOBAL=1.
+    used by local tools, tests, and the public no-auth MCP resource (where MCP
+    has no identity header to scope by); the authenticated HTTP layer never
+    reaches it without an identity unless TRIP_XRAY_GLOBAL=1.
     """
     db.ensure_schema()
     conn = db.get_conn()

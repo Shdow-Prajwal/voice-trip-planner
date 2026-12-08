@@ -353,8 +353,11 @@ def phonetic_amount(paise: int) -> str:
         # thousand 500".
         if th in _TWIN_STEMS:
             if rupees % 1000 == 0:
-                d0, d1 = _DIGIT_WORDS[th // 10], _DIGIT_WORDS[th % 10]
-                return f"{base} ({d0}-{d1} thousand)"
+                # The parenthetical must be readable as the same number. A
+                # digit-soup stem ("one-eight thousand") is a magnitude hint for
+                # a human reader, but a TTS reads it back as a different amount.
+                twin = _TWIN_MAP[th] * 1000
+                return f"{base} ({_rupee_words(rupees)}, not {_rupee_words(twin)})"
             return f"{base} ({_rupee_words(rupees)})"
         if 1300 <= rupees <= 1900 and rupees % 100 == 0:
             # 1,500 versus 15,000 is the same acoustic confusion one magnitude down.

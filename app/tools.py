@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import sqlite3
 import time
 from datetime import date, timedelta
@@ -104,6 +105,70 @@ def _parse_rupees_value(raw: Any, *, field: str) -> int:
         raise InvalidInput(str(exc), field=field) from exc
 
 
+_PREFERENCE_KEYS = {
+    "flight_preference",
+    "preference",
+    "min_hotel_rating",
+    "echo_seal",
+    "procl_lock",
+    "voice_pin",
+}
+
+
+def _validate_preferences(raw: Any) -> dict[str, Any]:
+    """Reject preference values the ranker cannot honour, instead of silently
+    treating them as "no preference" and returning a plausible wrong answer."""
+    if not isinstance(raw, dict):
+        raise InvalidInput("preferences must be an object", field="preferences")
+    prefs = dict(raw)
+    unknown = sorted(set(prefs) - _PREFERENCE_KEYS)
+    if unknown:
+        raise InvalidInput(
+            f"unknown preference(s): {', '.join(unknown)}",
+            field="preferences",
+            unknown_preferences=unknown,
+            allowed_preferences=sorted(_PREFERENCE_KEYS),
+        )
+    for key in ("flight_preference", "preference"):
+        value = prefs.get(key)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            prefs.pop(key, None)
+            continue
+        if not isinstance(value, str) or not recommend.is_known_preference(value):
+            raise InvalidInput(
+                f"{key} must be one of {', '.join(recommend.PREFERENCE_CHOICES)}",
+                field=key,
+                allowed=list(recommend.PREFERENCE_CHOICES),
+            )
+    if "min_hotel_rating" in prefs:
+        raw_rating = prefs["min_hotel_rating"]
+        if isinstance(raw_rating, bool):
+            raise InvalidInput("min_hotel_rating must be a whole number from 1 to 5", field="min_hotel_rating")
+        try:
+            if isinstance(raw_rating, float) and raw_rating.is_integer():
+                rating = int(raw_rating)
+            else:
+                rating = int(str(raw_rating).strip())
+        except (TypeError, ValueError) as exc:
+            raise InvalidInput(
+                "min_hotel_rating must be a whole number from 1 to 5",
+                field="min_hotel_rating",
+            ) from exc
+        if not 1 <= rating <= 5:
+            raise InvalidInput(
+                f"min_hotel_rating {rating} is outside the 1-5 star range; "
+                "I cannot filter hotels by a rating that does not exist",
+                field="min_hotel_rating",
+                min_allowed=1,
+                max_allowed=5,
+            )
+        prefs["min_hotel_rating"] = rating
+    for key in ("echo_seal", "procl_lock"):
+        if key in prefs:
+            prefs[key] = _bool(prefs, key)
+    return prefs
+
+
 def _budget_from_args(args: dict[str, Any]) -> int | None:
     # Collect every supplied spelling first: silently preferring budget_paise
     # over budget_rupees (or vice versa) can create a trip at the wrong price.
@@ -164,15 +229,26 @@ def _idempotent(
     return result
 
 
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}([T ].*)?$")
+
+
 def _date_warnings(value: Any, field: str) -> list[str]:
-    """A date in the past is stored, not silently ignored — say so out loud."""
+    """A date in the past, or a non-ISO spelling, is stored but never hidden."""
+    raw = str(value).strip()
     try:
-        parsed = inventory.parse_date(str(value), field)
+        parsed = inventory.parse_date(raw, field)
     except ToolError:
         return []
+    warnings: list[str] = []
+    if raw.lower() not in ("today", "tomorrow") and not _ISO_DATE_RE.match(raw):
+        warnings.append(
+            f"{field} {raw!r} is not ISO (YYYY-MM-DD); it was read as {parsed.isoformat()}"
+        )
     if parsed < date.today():
-        return [f"{field} {parsed.isoformat()} is in the past; these results are for that date"]
-    return []
+        warnings.append(
+            f"{field} {parsed.isoformat()} is in the past; these results are for that date"
+        )
+    return warnings
 
 
 def _trip_defaults(conn: sqlite3.Connection, args: dict[str, Any]) -> tuple[str, Any]:
@@ -218,7 +294,8 @@ def _create_trip(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, An
     if start_defaulted:
         start_raw = (date.today() + timedelta(days=30)).isoformat()
     end_raw = _str(args, "end_date", required=False) or _str(args, "checkout", required=False)
-    if not end_raw:
+    end_defaulted = end_raw is None
+    if end_defaulted:
         parsed_start = inventory.parse_date(start_raw, "start_date")
         end_raw = (parsed_start + timedelta(days=3)).isoformat()
     user_id = (
@@ -228,8 +305,7 @@ def _create_trip(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, An
         or "traveler"
     )
     raw_prefs = args.get("preferences")
-    if raw_prefs is not None and not isinstance(raw_prefs, dict):
-        raise InvalidInput("preferences must be an object", field="preferences")
+    prefs = _validate_preferences(raw_prefs if raw_prefs is not None else {})
     trip = trips.create_trip(
         conn,
         user_id=user_id,
@@ -238,19 +314,20 @@ def _create_trip(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, An
         start_date=start_raw,
         end_date=end_raw,
         budget_paise=budget,
-        preferences=raw_prefs or {},
+        preferences=prefs,
     )
-    warnings: list[str] = []
+    warnings = _date_warnings(start_raw, "start_date") + _date_warnings(end_raw, "end_date")
     parsed_start = inventory.parse_date(start_raw, "start_date")
-    if parsed_start < date.today():
-        warnings.append(
-            f"start_date {parsed_start.isoformat()} is in the past; the itinerary is "
-            "still stored exactly as given"
-        )
+    parsed_end = inventory.parse_date(end_raw, "end_date")
     if start_defaulted:
         trip["start_date_defaulted"] = True
         warnings.append(
             f"no start_date was given, so it defaulted to {parsed_start.isoformat()} (today + 30 days)"
+        )
+    if end_defaulted:
+        trip["end_date_defaulted"] = True
+        warnings.append(
+            f"no end_date was given, so it defaulted to {parsed_end.isoformat()} (start + 3 days)"
         )
     if warnings:
         trip["date_warnings"] = warnings
@@ -261,10 +338,13 @@ def _create_trip(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, An
     if budget_defaulted:
         db.audit("trip.silent_default", trip_id=trip["trip_id"], budget_defaulted=True)
         trip["budget_defaulted"] = True
+        budget_warning = "no budget was given, so it defaulted to ₹50,000"
+        trip["budget_warnings"] = [budget_warning]
         traps = trust_voice.scan_traps(conn, trip["trip_id"], budget_defaulted=True)
         trip["trap_flags"] = traps
         trip["spoken"] = trust_voice.format_risk_first(
-            traps, trip["spoken"] + " (Default ₹50,000 budget applied because none was specified.)"
+            traps,
+            trip["spoken"] + f" ({budget_warning[0].upper()}{budget_warning[1:]}.)",
         )
     return trip
 
@@ -737,13 +817,39 @@ def _reset_demo_data(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str
     }
 
 
+_DISRUPTION_KIND_ALIASES = {
+    "delay": "flight",
+    "delayed": "flight",
+    "cancellation": "flight",
+    "cancelled": "flight",
+    "cancel": "flight",
+    "flight_delay": "flight",
+    "flight_cancellation": "flight",
+    "hotel_delay": "hotel",
+    "hotel_cancellation": "hotel",
+}
+
+
+_CANCELLATION_KINDS = {"cancellation", "cancelled", "cancel", "flight_cancellation", "hotel_cancellation"}
+
+
+def _disruption_kind(args: dict[str, Any]) -> str:
+    raw = (_str(args, "kind", required=False) or "flight").strip().lower()
+    return _DISRUPTION_KIND_ALIASES.get(raw, raw)
+
+
+def _disruption_cancelled(args: dict[str, Any]) -> bool:
+    raw = (_str(args, "kind", required=False) or "flight").strip().lower()
+    return _bool(args, "cancelled", default=False) or raw in _CANCELLATION_KINDS
+
+
 def _simulate_disruption(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
     return saga.evaluate_disruption(
         conn,
         trip_id=_str(args, "trip_id"),
-        kind=_str(args, "kind", required=False) or "flight",
+        kind=_disruption_kind(args),
         delay_minutes=_int(args, "delay_minutes", default=240),
-        cancelled=_bool(args, "cancelled", default=False),
+        cancelled=_disruption_cancelled(args),
         reason=_str(args, "reason", required=False) or "Severe weather delay",
     )
 
@@ -752,9 +858,9 @@ def _solve_disruption_salvage(conn: sqlite3.Connection, args: dict[str, Any]) ->
     return saga.solve_disruption_salvage(
         conn,
         trip_id=_str(args, "trip_id"),
-        kind=_str(args, "kind", required=False) or "flight",
+        kind=_disruption_kind(args),
         delay_minutes=_int(args, "delay_minutes", default=240),
-        cancelled=_bool(args, "cancelled", default=False),
+        cancelled=_disruption_cancelled(args),
         reason=_str(args, "reason", required=False) or "Weather disruption",
         preserve_stars=_bool(args, "preserve_stars", default=False),
     )
@@ -873,11 +979,14 @@ def _recommend_trip_packages(conn: sqlite3.Connection, args: dict[str, Any]) -> 
         else (inventory.parse_date(str(start_date), "start_date") + timedelta(days=3)).isoformat()
     )
     raw_prefs = args.get("preferences")
-    if raw_prefs is not None and not isinstance(raw_prefs, dict):
-        raise InvalidInput("preferences must be an object", field="preferences")
-    prefs = raw_prefs or (json.loads(trip["preferences"] or "{}") if trip else {})
+    prefs = (
+        _validate_preferences(raw_prefs)
+        if raw_prefs is not None
+        else (json.loads(trip["preferences"] or "{}") if trip else {})
+    )
 
     budget_paise = _budget_from_args(args)
+    budget_defaulted = budget_paise is None and not trip_id
     if budget_paise is None:
         budget_paise = ledger.headroom(conn, trip_id) if trip_id else 5_000_000
 
@@ -906,7 +1015,7 @@ def _recommend_trip_packages(conn: sqlite3.Connection, args: dict[str, Any]) -> 
         solved["voice_seal"] = seal
         solved["trap_flags"] = traps
         solved["spoken"] = trust_voice.format_risk_first(traps, solved["spoken"])
-    return {
+    result = {
         "trip_id": trip_id,
         "provider": config.PROVIDER_MODE,
         "query": {
@@ -915,8 +1024,14 @@ def _recommend_trip_packages(conn: sqlite3.Connection, args: dict[str, Any]) -> 
             "start_date": str(start_date),
             "end_date": str(end_date),
         },
+        "date_warnings": _date_warnings(str(start_date), "start_date")
+        + _date_warnings(str(end_date), "end_date"),
         **solved,
     }
+    if budget_defaulted:
+        result["budget_defaulted"] = True
+        result["budget_warnings"] = ["no budget was given, so it defaulted to ₹50,000"]
+    return result
 
 
 def _effective_booking_status(row: Any) -> str:
@@ -1267,13 +1382,31 @@ def _export_certificate(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[
 
 def _verify_certificate(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
     payload = args.get("payload")
+    if payload is None:
+        payload = args.get("certificate")
     signature = args.get("signature_b64")
+    unwrapped = None
+    # Accept the natural export shapes: the whole export_certificate result
+    # ({"certificate": {...}}), its certificate object ({"payload", "signature_b64"}),
+    # or the bare payload + signature. Refusing the first two made an untampered
+    # certificate look forged (valid: false) instead of malformed.
+    if isinstance(payload, dict) and isinstance(payload.get("certificate"), dict):
+        payload = payload["certificate"]
+        unwrapped = "export_result"
+    if isinstance(payload, dict) and isinstance(payload.get("payload"), dict):
+        if not signature:
+            signature = payload.get("signature_b64")
+        payload = payload["payload"]
+        unwrapped = unwrapped or "certificate_object"
     if not isinstance(payload, dict):
-        raise InvalidInput("payload must be the certificate object that was issued")
+        raise InvalidInput(
+            "payload must be the certificate payload, the certificate object from "
+            "export_certificate, or the whole export result"
+        )
     if not signature:
         raise InvalidInput("signature_b64 is required")
     result = certificate.verify(payload, str(signature), args.get("public_key_pem"))
-    return {
+    response = {
         **result,
         # The check itself ran fine, so this is not a tool error; branch on `valid`
         # (or its alias `ok`) instead of isError.
@@ -1281,6 +1414,9 @@ def _verify_certificate(conn: sqlite3.Connection, args: dict[str, Any]) -> dict[
         "status": "valid" if result["valid"] else "invalid",
         "spoken": "Signature valid." if result["valid"] else f"Signature invalid: {result['reason']}",
     }
+    if unwrapped:
+        response["accepted_as"] = unwrapped
+    return response
 
 
 # --------------------------------------------------------------------------- #
@@ -1326,9 +1462,13 @@ TOOLS: dict[str, dict[str, Any]] = {
     "create_trip": {
         "description": (
             "Create a trip from the traveler's request. Budget may be given in rupees "
-            "(defaults to ₹50,000 if omitted). start_date defaults to today + 30 days and "
-            "end_date to start + 3 days; both defaults are reported as date_warnings. "
+            "(defaults to ₹50,000 if omitted; that default is reported in budget_warnings and "
+            "budget_defaulted, never applied silently). start_date defaults to today + 30 days "
+            "and end_date to start + 3 days; both defaults, past dates, and non-ISO spellings "
+            "(e.g. 20/12/2026 read as 2026-12-20) are reported as date_warnings. "
             "A start date in the past is accepted but flagged, never silently corrected. "
+            "Preferences are validated: min_hotel_rating must be 1-5 and flight_preference "
+            "one of cheapest/fastest/morning/balanced; an impossible preference is refused. "
             "These defaults exist for direct API callers only: a voice agent must pass the "
             "traveler's spoken budget and dates and must never rely on them."
         ),
@@ -1344,7 +1484,20 @@ TOOLS: dict[str, dict[str, Any]] = {
                 "budget_paise": {"type": "integer"},
                 "preferences": {
                     "type": "object",
-                    "description": 'Soft preferences, e.g. {"flight_preference": "morning", "min_hotel_rating": 4, "echo_seal": false}.',
+                    "description": (
+                        'Soft preferences, e.g. {"flight_preference": "morning", "min_hotel_rating": 4, "echo_seal": false}. '
+                        "min_hotel_rating must be 1-5; flight_preference must be cheapest, fastest, morning, or balanced."
+                    ),
+                    "properties": {
+                        "flight_preference": {
+                            "type": "string",
+                            "enum": list(recommend.PREFERENCE_CHOICES),
+                        },
+                        "min_hotel_rating": {"type": "integer", "minimum": 1, "maximum": 5},
+                        "echo_seal": {"type": "boolean"},
+                        "procl_lock": {"type": "boolean"},
+                        "voice_pin": {"type": "string"},
+                    },
                 },
             },
             ["origin", "destination"],
@@ -1364,7 +1517,13 @@ TOOLS: dict[str, dict[str, Any]] = {
             "Search flights (pass trip_id for bookable quote_ids, or origin/destination/depart_date directly). "
             f"Quotes stay bookable for {config.QUOTE_TTL_SECONDS} seconds. With trip_id, each option "
             "carries affordable=true/false against the remaining budget. Results are under `ranked` "
-            "(best first) with the top pick also in `recommended`; `count` is how many were found."
+            "(best first) with the top pick also in `recommended`; `count` is how many were found. "
+            "Response fields: `pareto_ids` are the non-dominated item_ids on price and duration; "
+            "`hdss_schedule` is the recommended spoken order with true_cost; `stress_replay` is a "
+            "read-only robustness check for the top pick; `trap_flags` are advisory risk clauses; "
+            "`date_warnings` reports past or non-ISO dates; `unallocated_budget` is spendable now. "
+            "A flight_preference of 'morning' means a 05:00-11:59 departure, and non-morning "
+            "options are flagged with PREFERENCE_DRIFT rather than reported as applied."
         ),
         "inputSchema": _schema(
             {
@@ -1385,8 +1544,10 @@ TOOLS: dict[str, dict[str, Any]] = {
             f"Quotes stay bookable for {config.QUOTE_TTL_SECONDS} seconds. With trip_id, each option "
             "carries affordable=true/false against the remaining budget. Results are under `ranked` "
             "(best first) with the top pick also in `recommended`; `count` is how many the city has "
-            "and `matched_count` is how many passed the trip's preferences. Call this only when "
-            "the traveler asks about hotels or stays, never as a follow-up to a flight search."
+            "and `matched_count` is how many passed the trip's preferences. `pareto_ids` are the "
+            "non-dominated item_ids on price and rating, and the explanation states when a "
+            "min_hotel_rating filter matched nothing and all hotels are being shown. Call this only "
+            "when the traveler asks about hotels or stays, never as a follow-up to a flight search."
         ),
         "inputSchema": _schema(
             {
@@ -1406,7 +1567,8 @@ TOOLS: dict[str, dict[str, Any]] = {
             "Search tours and activities in a city (pass trip_id for bookable quote_ids, or city/date directly). "
             f"Quotes stay bookable for {config.QUOTE_TTL_SECONDS} seconds. With trip_id it returns the "
             "same unallocated_budget, affordable_item_ids and per-item affordable flag as flight/hotel search. "
-            "Results are under `ranked` (best first) with the top pick also in `recommended`."
+            "Results are under `ranked` (best first) with the top pick also in `recommended`; "
+            "`pareto_ids` are the non-dominated item_ids on price."
         ),
         "inputSchema": _schema(
             {"trip_id": _TRIP_ID, "city": {"type": "string"}, "date": {"type": "string"}}, []
@@ -1584,7 +1746,12 @@ TOOLS: dict[str, dict[str, Any]] = {
             "action, target, trip and price, plus the sentence to say out loud. Read the phrase, "
             f"wait for a spoken yes, then pass the token to the action. The token expires after "
             f"{config.APPROVAL_TTL_SECONDS} seconds. Refused for a target that is already final "
-            "(confirmed, cancelled, or already used) — there is nothing left to approve."
+            "(confirmed, cancelled, or already used) — there is nothing left to approve. "
+            "`target_id_kind` names the id type for this action (booking_id, quote_id, or plan_id). "
+            "`echo_challenge` is the readback spec when echo is required; `procl_lock` is the "
+            "contrast cue when PROCL is required; `mandatory_disclosures` and `trap_flags` are the "
+            "risk clauses already prefixed to `phrase`; `requires_pin`/`requires_echo` say what the "
+            "action will demand."
         ),
         "inputSchema": _schema(
             {
@@ -1685,13 +1852,23 @@ TOOLS: dict[str, dict[str, Any]] = {
     },
     "verify_certificate": {
         "description": (
-            "Verify a certificate's signature against the payload. A forged or edited certificate is "
-            "a successful check with a negative answer: isError stays false, so branch on 'valid' "
-            "(alias 'ok'); 'status' is 'valid' or 'invalid'."
+            "Verify a certificate's signature against the payload. Accepts the bare payload plus "
+            "signature_b64, the `certificate` object returned by export_certificate, or the whole "
+            "export_certificate result. A forged or edited certificate is a successful check with a "
+            "negative answer: isError stays false, so branch on 'valid' (alias 'ok'); 'status' is "
+            "'valid' or 'invalid'. `accepted_as` names the wrapper that was unwrapped, if any."
         ),
         "inputSchema": _schema(
-            {"payload": {"type": "object"}, "signature_b64": {"type": "string"}, "public_key_pem": {"type": "string"}},
-            ["payload", "signature_b64"],
+            {
+                "payload": {"type": "object", "description": "Certificate payload, or the certificate object."},
+                "certificate": {
+                    "type": "object",
+                    "description": "The `certificate` object from export_certificate; alternative to payload.",
+                },
+                "signature_b64": {"type": "string"},
+                "public_key_pem": {"type": "string"},
+            },
+            [],
         ),
         "handler": _verify_certificate,
         "mutating": False,
@@ -1719,13 +1896,19 @@ TOOLS: dict[str, dict[str, Any]] = {
     },
     "simulate_disruption": {
         "description": (
-            "Evaluate a flight delay or cancellation mid-trip, check itinerary collisions, "
-            "and compute budget-safe replacement quotes ready for request_approval + change_*."
+            "Evaluate a disruption to the active flight or hotel booking: a delay (delay_minutes) "
+            "or a cancellation (cancelled=true), check itinerary collisions, and compute budget-safe "
+            "replacement quotes ready for request_approval + change_*. `kind` selects which booking "
+            "is disrupted; it is not the disruption type."
         ),
         "inputSchema": _schema(
             {
                 "trip_id": _TRIP_ID,
-                "kind": {"type": "string", "enum": ["flight", "hotel"], "description": "flight or hotel"},
+                "kind": {
+                    "type": "string",
+                    "enum": ["flight", "hotel"],
+                    "description": "Which active booking is disrupted: flight or hotel (default flight). For flights, 'delay' is a delay alias and 'cancellation' implies cancelled=true.",
+                },
                 "delay_minutes": {"type": "integer", "description": "Delay duration in minutes."},
                 "cancelled": {"type": "boolean", "description": "True if the provider cancelled the booking."},
                 "reason": {"type": "string", "description": "Short reason such as 'Weather delay at DEL'."},
@@ -1744,7 +1927,11 @@ TOOLS: dict[str, dict[str, Any]] = {
         "inputSchema": _schema(
             {
                 "trip_id": _TRIP_ID,
-                "kind": {"type": "string", "enum": ["flight", "hotel"], "description": "Disrupted booking kind (default 'flight')."},
+                "kind": {
+                    "type": "string",
+                    "enum": ["flight", "hotel"],
+                    "description": "Disrupted booking kind (default 'flight'). For flights, 'delay' is a delay alias and 'cancellation' implies cancelled=true.",
+                },
                 "delay_minutes": {"type": "integer", "description": "Delay duration in minutes."},
                 "cancelled": {"type": "boolean", "description": "True if the provider cancelled the booking."},
                 "reason": {"type": "string", "description": "Short disruption reason."},
@@ -1823,7 +2010,17 @@ TOOLS: dict[str, dict[str, Any]] = {
                 "budget": {"type": ["string", "number"]},
                 "preferences": {
                     "type": "object",
-                    "description": 'Soft preferences, e.g. {"flight_preference": "morning", "min_hotel_rating": 4}.',
+                    "description": (
+                        'Soft preferences, e.g. {"flight_preference": "morning", "min_hotel_rating": 4}. '
+                        "min_hotel_rating must be 1-5; flight_preference must be cheapest, fastest, morning, or balanced."
+                    ),
+                    "properties": {
+                        "flight_preference": {
+                            "type": "string",
+                            "enum": list(recommend.PREFERENCE_CHOICES),
+                        },
+                        "min_hotel_rating": {"type": "integer", "minimum": 1, "maximum": 5},
+                    },
                 },
             },
             [],

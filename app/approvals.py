@@ -503,11 +503,16 @@ def request(
         requires_procl=requires_procl,
     )
     seal, _, _ = trust_voice.trip_voice_seal(conn, trip_id)
+    target_field = {"booking": "booking_id", "quote": "quote_id", "plan": "plan_id"}[target_kind]
     return {
         "approval_token": token,
         "trip_id": trip_id,
         "action": action,
         "target_id": target_id,
+        # The token target is polymorphic across actions; name the id type so a
+        # caller can tell a booking_id from a quote_id without guessing.
+        "target_id_kind": target_field,
+        "target_id_help": f"{action} takes this value as {target_field}",
         "amount_paise": amount,
         "amount": format_inr_short(amount),
         "requires_pin": pin_required,

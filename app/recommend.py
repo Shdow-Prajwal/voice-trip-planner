@@ -25,6 +25,13 @@ _PREF_ALIASES = {
 }
 
 
+PREFERENCE_CHOICES = tuple(sorted(set(_PREF_ALIASES.values())))
+
+
+def is_known_preference(value: Any) -> bool:
+    return str(value).strip().lower() in _PREF_ALIASES
+
+
 def preference(prefs: dict[str, Any] | None) -> str:
     prefs = prefs if isinstance(prefs, dict) else {}
     raw = str(prefs.get("flight_preference") or prefs.get("preference") or "").strip().lower()
@@ -139,7 +146,10 @@ def rank_flights(items: list[dict[str, Any]], prefs: dict[str, Any] | None = Non
         cost = _norm(item["price_paise"], p_lo, p_hi)
         if pref == "morning":
             hour = datetime.fromisoformat(item["depart_at"]).hour
-            time_cost = min(abs(hour - 9), 12) / 12
+            # A morning request is a constraint on the departure window, not a
+            # soft nudge: 05:00-11:59 is morning, everything else loses to any
+            # morning option (the time weight exceeds the maximum price weight).
+            time_cost = 0.0 if 5 <= hour < 12 else 1.0
         else:
             time_cost = _norm(item["duration_minutes"], d_lo, d_hi)
         score = weights[0] * cost + weights[1] * time_cost
@@ -177,9 +187,17 @@ def rank_flights(items: list[dict[str, Any]], prefs: dict[str, Any] | None = Non
     spoken_window = sum(r["estimated_tts_seconds"] for r in hdss_schedule[:3])
     dynamic_ttl = max(60, min(300, int(round(spoken_window + 45))))
 
+    preference_satisfied = True
+    if pref == "morning":
+        preference_satisfied = any(
+            5 <= datetime.fromisoformat(item["depart_at"]).hour < 12 for item in items
+        )
     explanation = _flight_explanation(ranked, pref)
+    if not preference_satisfied:
+        explanation += " No flight on this date departs in the morning, so these are the closest options."
     return {
         "preference_applied": pref,
+        "preference_satisfied": preference_satisfied,
         "recommended": ranked[0],
         "ranked": ranked,
         "alternatives": ranked[1:4],
