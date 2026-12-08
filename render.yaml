@@ -11,6 +11,10 @@ services:
         value: 3.11.9
       - key: TRIP_PUBLIC_MCP
         value: "1"
+      - key: TRIP_ALLOW_DEMO_RESET
+        value: "1"
+      - key: TRIP_XRAY_GLOBAL
+        value: "1"
       - key: TRIP_DATA_DIR
         value: /tmp/voice-trip-data
       - key: TRIP_KEYS_DIR

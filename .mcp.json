@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "voice-trip-planner": {
+      "type": "http",
+      "url": "https://voice-trip-planner-mcp.onrender.com/mcp"
+    }
+  }
+}
