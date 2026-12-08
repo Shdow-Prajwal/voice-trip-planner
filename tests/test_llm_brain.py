@@ -392,7 +392,8 @@ def test_llm_brain_network_failure_preserves_history(env):
     )
     reply = brain.turn("Hello")
     assert "connection" in reply.lower()
-    assert len(brain._openai_messages) == 1  # only system prompt remains
+    # The failed turn keeps the traveler's own words so the next turn still has context.
+    assert brain._openai_messages[-1] == {"role": "user", "content": "Hello"}
 
 
 def test_gemini_falls_back_from_default_to_next_lite_on_retriable_error(env):

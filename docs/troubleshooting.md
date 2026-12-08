@@ -82,14 +82,14 @@ notice on stderr the first time a session is created.
 When the key *is* set, `POST /voice/tts` returns `reason` instead of audio, e.g.
 `no_key`, `gemini-3.8-flash-lite-tts:rate_limited`, `...:http_404` (model not
 available for this key) or `...:empty_audio`. The orb logs that reason as
-`[voice] Gemini TTS unavailable (attempt N): ...` and retries that same line three
-times over about two seconds, so a transient 429 does not cost the line its voice.
+`[voice] Gemini TTS unavailable (attempt N): ...` and retries that same line once more
+after half a second, so one dropped request does not change the voice.
 
-Fallback is decided **per line**: if those retries still produce no audio, only that
-line is spoken by the browser voice and the next line asks Gemini again. There is no
-session-wide cooldown any more, because one dropped chunk used to make the whole
-conversation robotic. To remove the browser voice entirely, fix the key or the model
-name shown in the reason (see `agent/voice.py` `_TTS_MODELS`).
+Fallback is decided **per session**: if that retry still produces no audio, the rest
+of the conversation uses the browser voice, because alternating Gemini and browser
+voices line by line sounded broken. Starting a new session tries Gemini again. To
+remove the browser voice entirely, fix the key or the model name shown in the reason
+(see `agent/voice.py` `_TTS_MODELS`).
 
 **`--tts` cut replies off, or took minutes**
 The old path created a fresh `pyttsx3` engine per line. Its SAPI5 driver returns from

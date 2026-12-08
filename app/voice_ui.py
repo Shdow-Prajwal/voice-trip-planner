@@ -209,11 +209,13 @@ VOICE_HTML = r"""<!DOCTYPE html>
   let sessionId = null;
   let hasGeminiStt = false;
   let hasGeminiTts = false;
-  // Fallback is decided per line, never for the whole session: a line Gemini
-  // cannot say is spoken by the browser voice, and the next line tries Gemini
-  // again. There is deliberately no session-wide cooldown.
-  const TTS_ATTEMPT_DELAYS_MS = [0, 400, 1100];
+  // Fallback is decided once per session: the first line Gemini cannot say puts
+  // the rest of the conversation on the browser voice, so the traveler never
+  // hears two voices alternate line by line. A new session tries Gemini again.
+  // One quick retry still covers a single dropped request.
+  const TTS_ATTEMPT_DELAYS_MS = [0, 500];
   let lockedWebVoice = null;
+  let ttsSessionFallback = false;
 
   // Audio graph & capture state
   let audioCtx = null;
@@ -633,9 +635,9 @@ VOICE_HTML = r"""<!DOCTYPE html>
   }
 
   async function fetchTtsChunk(text, epoch) {
-    // Try the same line up to three times over roughly two seconds. Gemini
-    // occasionally drops a single request (429, timeout, empty audio); that must
-    // not cost the rest of the turn its voice.
+    // Try the same line twice over about half a second. Gemini occasionally drops
+    // a single request (429, timeout, empty audio); a quick retry keeps that one
+    // blip from switching the whole session to another voice.
     for (let attempt = 0; attempt < TTS_ATTEMPT_DELAYS_MS.length; attempt++) {
       if (!active || epoch !== playbackEpoch) return null;
       const delay = TTS_ATTEMPT_DELAYS_MS[attempt];
@@ -666,8 +668,8 @@ VOICE_HTML = r"""<!DOCTYPE html>
     setOrbState("speaking");
     if (isApproval) playConfirmationChime();
 
-    if (!hasGeminiTts) {
-      console.log("[voice] speakChunks: no Gemini key, using web speech");
+    if (!hasGeminiTts || ttsSessionFallback) {
+      console.log("[voice] speakChunks: web voice for this session");
       for (const ch of chunks) {
         if (!active || myEpoch !== playbackEpoch) break;
         await speakWebSpeech(ch, myEpoch);
@@ -677,9 +679,11 @@ VOICE_HTML = r"""<!DOCTYPE html>
     }
 
     // Prefetch the next line while the current one plays, so the reply does not
-    // pause between chunks. Each line decides its own fallback.
+    // pause between chunks. The session stays on one voice throughout.
     const startFetch = (index) =>
-      index < chunks.length ? fetchTtsChunk(chunks[index], myEpoch) : Promise.resolve(null);
+      index < chunks.length && !ttsSessionFallback
+        ? fetchTtsChunk(chunks[index], myEpoch)
+        : Promise.resolve(null);
     let pendingAudio = preloadedB64 ? Promise.resolve(preloadedB64) : startFetch(0);
 
     for (let i = 0; i < chunks.length; i++) {
@@ -697,9 +701,13 @@ VOICE_HTML = r"""<!DOCTYPE html>
           console.warn("[voice] TTS playback failed, web voice for this line:", err);
         }
       } else {
-        console.warn("[voice] no Gemini audio for this line, web voice for this line only");
+        console.warn("[voice] no Gemini audio for this line, switching this session to web voice");
       }
       if (!spoke && active && myEpoch === playbackEpoch) {
+        if (!ttsSessionFallback) {
+          ttsSessionFallback = true;
+          console.warn("[voice] Gemini voice unavailable; browser voice for the rest of this session");
+        }
         await speakWebSpeech(chunks[i], myEpoch);
       }
     }
@@ -782,9 +790,12 @@ VOICE_HTML = r"""<!DOCTYPE html>
 
     let calibCount = 0;
     let calibSum = 0;
-    const SILENCE_MS = 1650;
+    // A long prompt must be captured in full. The old 25-second cap cut the
+    // traveler off mid-sentence, and the truncated clip then timed out in
+    // transcription, so everything said before the cut vanished.
+    const SILENCE_MS = 2000;
     const MIN_SPEECH_MS = 380;
-    const MAX_UTTERANCE_MS = 25000;
+    const MAX_UTTERANCE_MS = 60000;
     let speechStartMs = 0;
 
     scriptNode.onaudioprocess = (ev) => {
@@ -885,6 +896,7 @@ VOICE_HTML = r"""<!DOCTYPE html>
     active = true;
     muted = false;
     pendingApproval = false;
+    ttsSessionFallback = false;
     muteBtn.classList.remove("muted");
     startWrap.classList.add("hidden");
     controls.classList.remove("hidden");

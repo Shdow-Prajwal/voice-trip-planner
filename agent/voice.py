@@ -466,7 +466,9 @@ def _transcribe_gemini(wav_bytes: bytes, api_key: str) -> str | None:
     for model in _STT_MODELS:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         try:
-            resp = httpx.post(url, headers=headers, json=payload, timeout=10.0)
+            # A long utterance takes longer than ten seconds to transcribe, and a
+            # timeout there silently threw the traveler's words away.
+            resp = httpx.post(url, headers=headers, json=payload, timeout=45.0)
             if resp.status_code >= 400:
                 continue
             candidates = resp.json().get("candidates") or []
@@ -499,7 +501,7 @@ def _transcribe_groq_whisper(wav_bytes: bytes, api_key: str) -> str | None:
                     "temperature": "0",
                 },
                 files={"file": ("audio.wav", wav_bytes, "audio/wav")},
-                timeout=10.0,
+                timeout=45.0,
             )
             if resp.status_code >= 400:
                 continue

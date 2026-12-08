@@ -517,6 +517,29 @@ class LLMBrain:
                 return direct
         return reply or "Done."
 
+    def _rollback_openai(self) -> None:
+        """Drop a failed turn's model frames but keep the traveler's own words."""
+        for index in range(len(self._openai_messages) - 1, 0, -1):
+            if self._openai_messages[index].get("role") == "user":
+                del self._openai_messages[index + 1:]
+                return
+        del self._openai_messages[1:]
+
+    def _rollback_gemini(self) -> None:
+        """Drop a failed turn's model frames but keep the traveler's own words.
+
+        Tool results are also `user` turns, so the utterance is the last user turn
+        that carries spoken text, not merely the last one in the list.
+        """
+        for index in range(len(self._gemini_contents) - 1, -1, -1):
+            entry = self._gemini_contents[index]
+            if entry.get("role") == "user" and any(
+                "text" in part for part in entry.get("parts") or []
+            ):
+                del self._gemini_contents[index + 1:]
+                return
+        self._gemini_contents.clear()
+
     def turn(self, utterance: str) -> str:
         text = utterance.strip()
         if not text:
@@ -669,7 +692,6 @@ class LLMBrain:
         raise last_exc
 
     def _turn_openai(self, text: str) -> str:
-        checkpoint = len(self._openai_messages)
         self._openai_messages.append({"role": "user", "content": text})
         headers = {
             "Authorization": f"Bearer {self.config.api_key}",
@@ -683,18 +705,17 @@ class LLMBrain:
             tools_payload = self._openai_tools_payload()
             if self.config.provider in ("groq", "ollama"):
                 self._trim_openai_history()
-                checkpoint = min(checkpoint, len(self._openai_messages))
             try:
                 response = self._post_openai_with_fallback(
                     headers, self._openai_messages, tools_payload
                 )
             except httpx.HTTPError:
-                del self._openai_messages[checkpoint:]
+                self._rollback_openai()
                 return "I had a brief connection hiccup with the language model. Please say that again."
             if response.status_code >= 400:
                 detail = _extract_api_error(response)
                 print(f"[LLM {response.status_code}] {detail}", file=sys.stderr, flush=True)
-                del self._openai_messages[checkpoint:]
+                self._rollback_openai()
                 if response.status_code in (401, 402, 403):
                     return (
                         f"My language model API key was rejected or reached its limit "
@@ -704,14 +725,14 @@ class LLMBrain:
             try:
                 data = response.json()
             except (ValueError, json.JSONDecodeError):
-                del self._openai_messages[checkpoint:]
+                self._rollback_openai()
                 return "I received an unreadable response from the language model. Please try again."
             if "error" in data and not data.get("choices"):
-                del self._openai_messages[checkpoint:]
+                self._rollback_openai()
                 return "The language model returned an error. Please try again."
             choices = data.get("choices") or []
             if not choices:
-                del self._openai_messages[checkpoint:]
+                self._rollback_openai()
                 return "I did not get a response back. Please repeat that."
             message = choices[0].get("message") or {}
             raw_tool_calls = message.get("tool_calls") or []
@@ -776,7 +797,7 @@ class LLMBrain:
                     }
                 )
 
-        del self._openai_messages[checkpoint:]
+        self._rollback_openai()
         return "I needed too many steps to complete that request. Could you rephrase it?"
 
     # ------------------------------------------------------------------ #
@@ -795,8 +816,13 @@ class LLMBrain:
         return [{"functionDeclarations": declarations}]
 
     def _turn_gemini(self, text: str) -> str:
-        checkpoint = len(self._gemini_contents)
-        self._gemini_contents.append({"role": "user", "parts": [{"text": text}]})
+        # The traveler's words stay in the history even if this turn fails, so a
+        # network hiccup no longer makes the agent forget what was just said. A
+        # leftover user turn absorbs the new utterance to keep roles alternating.
+        if self._gemini_contents and self._gemini_contents[-1].get("role") == "user":
+            self._gemini_contents[-1].setdefault("parts", []).append({"text": text})
+        else:
+            self._gemini_contents.append({"role": "user", "parts": [{"text": text}]})
         headers = {
             "x-goog-api-key": self.config.api_key,
             "Content-Type": "application/json",
@@ -813,12 +839,12 @@ class LLMBrain:
             try:
                 response = self._post_gemini_with_fallback(headers, body)
             except httpx.HTTPError:
-                del self._gemini_contents[checkpoint:]
+                self._rollback_gemini()
                 return "I had a brief connection hiccup with Gemini. Please say that again."
             if response.status_code >= 400:
                 detail = _extract_api_error(response)
                 print(f"[Gemini {response.status_code}] {detail}", file=sys.stderr, flush=True)
-                del self._gemini_contents[checkpoint:]
+                self._rollback_gemini()
                 if response.status_code in (401, 402, 403):
                     return (
                         f"My Gemini API key was rejected or reached its limit "
@@ -828,11 +854,11 @@ class LLMBrain:
             try:
                 data = response.json()
             except (ValueError, json.JSONDecodeError):
-                del self._gemini_contents[checkpoint:]
+                self._rollback_gemini()
                 return "I received an unreadable response from Gemini. Please try again."
             candidates = data.get("candidates") or []
             if not candidates:
-                del self._gemini_contents[checkpoint:]
+                self._rollback_gemini()
                 return "I did not get a response back. Please repeat that."
             content = candidates[0].get("content") or {}
             parts = content.get("parts") or []
@@ -861,5 +887,5 @@ class LLMBrain:
                 )
             self._gemini_contents.append({"role": "user", "parts": response_parts})
 
-        del self._gemini_contents[checkpoint:]
+        self._rollback_gemini()
         return "I needed too many steps to complete that request. Could you rephrase it?"

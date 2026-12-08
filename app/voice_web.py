@@ -69,9 +69,10 @@ def _load_brain(user: str) -> tuple[Any, str]:
         load_dotenv()
     api = InProcessApi(user=user)
     try:
-        # Voice turns pay this model round-trip once per tool step; cap it tightly so
-        # one stalled model cannot freeze the orb for the full client timeout.
-        return LLMBrain(api, timeout=12.0), "llm"
+        # Voice turns pay this round-trip once per tool step, and a two- or
+        # three-step Gemini turn often needs more than twelve seconds. The old cap
+        # surfaced as a "connection hiccup" on requests that were still healthy.
+        return LLMBrain(api, timeout=30.0), "llm"
     except LLMConfigError:
         return Brain(api), "rule"
 
@@ -204,7 +205,21 @@ def process_turn(
                 "chunks": [],
                 "pending_approval": bool(getattr(sess.brain, "pending", None)),
             }
-        heard = (agent_voice.transcribe_audio(wav_bytes) or "").strip()
+        heard = agent_voice.transcribe_audio(wav_bytes)
+        if heard is None:
+            # A transcription error (usually a timeout on a long utterance) used to
+            # end the turn in silence, so the traveler's words simply vanished. Say
+            # so and ask again instead of pretending nothing was said.
+            reply = "I did not catch that. Please say it again."
+            chunks = agent_voice._split_tts_chunks(reply, max_words=18)
+            return {
+                "no_speech": False,
+                "ended": False,
+                "reply": reply,
+                "chunks": chunks,
+                "pending_approval": bool(getattr(sess.brain, "pending", None)),
+            }
+        heard = heard.strip()
         if not heard or heard == agent_voice._NO_SPEECH_TOKEN:
             return {
                 "no_speech": True,

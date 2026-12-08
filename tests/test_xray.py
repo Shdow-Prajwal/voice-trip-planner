@@ -121,3 +121,20 @@ def test_xray_transcript_endpoint_requires_auth_and_streams(env):
         snap = client.get("/xray/state", headers=AUTH).json()
         assert snap["transcript"][-1]["speaker"] == "Traveler"
         assert snap["transcript"][-1]["text"] == "Plan Jaipur to Udaipur"
+
+
+def test_xray_transcript_keeps_the_whole_conversation(env):
+    with TestClient(app) as client:
+        for index in range(40):
+            ok = client.post(
+                "/xray/transcript",
+                json={"speaker": "Traveler", "text": f"turn {index}"},
+                headers=AUTH,
+            )
+            assert ok.status_code == 200
+        snap = client.get("/xray/state", headers=AUTH).json()
+        texts = [row["text"] for row in snap["transcript"]]
+        # A long session must not lose its beginning: the old panel was capped at
+        # the last 20 turns of a 50-row audit window.
+        assert "turn 0" in texts
+        assert texts[-1] == "turn 39"

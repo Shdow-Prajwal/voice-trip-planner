@@ -211,6 +211,45 @@ def _recent_audit(
     return out
 
 
+def _recent_voice_turns(
+    conn: sqlite3.Connection, owned_ids: set[str] | None, limit: int = 400
+) -> list[dict[str, Any]]:
+    """Newest-first voice turns, independent of the small mixed audit window.
+
+    The transcript panel used to share `_recent_audit`'s 50-row window and then
+    keep only 20 turns, so any longer conversation silently lost its beginning.
+    """
+    sql = "SELECT id, at, trip_id, event, detail FROM audit_log WHERE event = 'voice.turn'"
+    params: list[Any] = []
+    if owned_ids is not None:
+        ids = sorted(owned_ids)
+        if ids:
+            placeholders = ",".join("?" for _ in ids)
+            sql += f" AND (trip_id IS NULL OR trip_id IN ({placeholders}))"
+            params.extend(ids)
+        else:
+            sql += " AND trip_id IS NULL"
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(limit)
+    rows = conn.execute(sql, params).fetchall()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            detail = json.loads(row["detail"] or "{}")
+        except json.JSONDecodeError:
+            detail = {"raw": row["detail"]}
+        out.append(
+            {
+                "id": int(row["id"]),
+                "at": row["at"],
+                "trip_id": row["trip_id"],
+                "event": row["event"],
+                "detail": detail,
+            }
+        )
+    return out
+
+
 def snapshot(trip_id: str | None = None, principal: str | None = None) -> dict[str, Any]:
     """Build a complete read-only state snapshot for `/xray/state`.
 
@@ -272,9 +311,8 @@ def snapshot(trip_id: str | None = None, principal: str | None = None) -> dict[s
             "speaker": ev["detail"].get("speaker", "System"),
             "text": ev["detail"].get("text", ""),
         }
-        for ev in reversed(all_audit)
-        if ev["event"] == "voice.turn"
-    ][-20:]
+        for ev in reversed(_recent_voice_turns(conn, owned_ids))
+    ]
     disruptions = [
         {"id": ev["id"], "at": ev["at"], **ev["detail"]}
         for ev in all_audit

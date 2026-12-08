@@ -525,11 +525,14 @@ def test_voice_orb_ui_and_live_session_endpoints(env, monkeypatch):
         assert "Thinking..." in page.text
         assert "Speaking" in page.text
         assert "Mic Muted" in page.text
-        # Fallback is per line, not per session: there must be no session cooldown
-        # that would keep the whole conversation on the browser voice.
+        # Fallback is per session, not per line: once Gemini fails, the rest of the
+        # conversation stays on the browser voice instead of alternating.
         assert "ttsCooldownUntil" not in page.text
         assert "TTS_ATTEMPT_DELAYS_MS" in page.text
-        assert "web voice for this line only" in page.text
+        assert "ttsSessionFallback" in page.text
+        assert "rest of this session" in page.text
+        # A long prompt is captured whole instead of being cut into a second turn.
+        assert "MAX_UTTERANCE_MS = 60000" in page.text
         assert "#000000" in page.text
 
         # Origin gate blocks untrusted origins; auth gate protects session endpoints when auth is enabled.
@@ -675,3 +678,30 @@ def test_groq_whisper_stt_priority_silence_and_gemini_fallback(monkeypatch):
 
     monkeypatch.setattr(voice.httpx, "post", _fallback_post)
     assert voice.transcribe_audio(wav) == "Book morning flight"
+
+
+def test_voice_turn_speaks_when_transcription_fails(env, monkeypatch):
+    from agent import voice as agent_voice
+    from app import voice_web
+
+    monkeypatch.setattr(agent_voice, "_gemini_key", lambda: "gem-test")
+    monkeypatch.setattr(agent_voice, "_groq_key", lambda: None)
+    # A transcription timeout used to end the turn silently, so the traveler's
+    # words vanished with no reply at all.
+    monkeypatch.setattr(agent_voice, "transcribe_audio", lambda wav: None)
+    session = voice_web.create_session(principal="traveler")
+    sid = session["session_id"]
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * 16000)  # 1 second
+    audio_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    out = voice_web.process_turn(sid, audio_b64=audio_b64, principal="traveler")
+    assert out["no_speech"] is False
+    assert "did not catch" in out["reply"].lower()
+    assert out["chunks"]
+    voice_web.delete_session(sid, principal="traveler")

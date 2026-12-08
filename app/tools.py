@@ -1328,7 +1328,9 @@ TOOLS: dict[str, dict[str, Any]] = {
             "Create a trip from the traveler's request. Budget may be given in rupees "
             "(defaults to ₹50,000 if omitted). start_date defaults to today + 30 days and "
             "end_date to start + 3 days; both defaults are reported as date_warnings. "
-            "A start date in the past is accepted but flagged, never silently corrected."
+            "A start date in the past is accepted but flagged, never silently corrected. "
+            "These defaults exist for direct API callers only: a voice agent must pass the "
+            "traveler's spoken budget and dates and must never rely on them."
         ),
         "inputSchema": _schema(
             {
@@ -1383,7 +1385,8 @@ TOOLS: dict[str, dict[str, Any]] = {
             f"Quotes stay bookable for {config.QUOTE_TTL_SECONDS} seconds. With trip_id, each option "
             "carries affordable=true/false against the remaining budget. Results are under `ranked` "
             "(best first) with the top pick also in `recommended`; `count` is how many the city has "
-            "and `matched_count` is how many passed the trip's preferences."
+            "and `matched_count` is how many passed the trip's preferences. Call this only when "
+            "the traveler asks about hotels or stays, never as a follow-up to a flight search."
         ),
         "inputSchema": _schema(
             {
@@ -1415,7 +1418,8 @@ TOOLS: dict[str, dict[str, Any]] = {
     "hold_flight": {
         "description": (
             "Step 1 of flight booking: reserve quote_id and return booking_id. Next call "
-            f"request_approval then confirm_flight. The hold expires after {config.HOLD_TTL_SECONDS} seconds."
+            f"request_approval then confirm_flight. The hold expires after {config.HOLD_TTL_SECONDS} seconds. "
+            "Call it only after the traveler chooses that option in their latest turn."
         ),
         "inputSchema": _schema(
             {"trip_id": _TRIP_ID, "quote_id": _QUOTE_ID, "idempotency_key": _IDEMPOTENCY},
@@ -1479,7 +1483,8 @@ TOOLS: dict[str, dict[str, Any]] = {
     "hold_hotel": {
         "description": (
             "Step 1 of hotel booking: reserve quote_id and return booking_id. Next call "
-            f"request_approval then confirm_hotel. The hold expires after {config.HOLD_TTL_SECONDS} seconds."
+            f"request_approval then confirm_hotel. The hold expires after {config.HOLD_TTL_SECONDS} seconds. "
+            "Call it only after the traveler chooses that option in their latest turn."
         ),
         "inputSchema": _schema(
             {"trip_id": _TRIP_ID, "quote_id": _QUOTE_ID, "idempotency_key": _IDEMPOTENCY},
@@ -1783,7 +1788,9 @@ TOOLS: dict[str, dict[str, Any]] = {
         "description": (
             "Raise or safely adjust a trip's budget via a balanced ADJUST_BUDGET ledger entry. "
             "Pass either budget_rupees (the new total) or delta_rupees (the change), never both; "
-            "sending both is rejected instead of silently dropping the delta."
+            "sending both is rejected instead of silently dropping the delta. Call it only when "
+            "the traveler explicitly asks to change the budget; never raise a budget to make an "
+            "option affordable."
         ),
         "inputSchema": _schema(
             {

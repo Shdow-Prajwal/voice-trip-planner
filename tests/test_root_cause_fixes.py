@@ -638,7 +638,7 @@ def test_agent_brain_llm_rollback_schemas_and_voice_wav(env, monkeypatch):
         http_client=httpx.Client(transport=httpx.MockTransport(_loop_openai)),
     )
     assert "too many steps" in ob.turn("Check my trip").lower()
-    assert len(ob._openai_messages) == 1
+    assert ob._openai_messages[-1]["content"] == "Check my trip"
 
     def _non_json_200(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text="<html>Bad Proxy</html>")
@@ -650,7 +650,7 @@ def test_agent_brain_llm_rollback_schemas_and_voice_wav(env, monkeypatch):
         http_client=httpx.Client(transport=httpx.MockTransport(_non_json_200)),
     )
     assert "unreadable" in ob2.turn("Hello").lower()
-    assert len(ob2._openai_messages) == 1
+    assert ob2._openai_messages[-1]["content"] == "Hello"
 
     def _loop_gemini(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -666,7 +666,7 @@ def test_agent_brain_llm_rollback_schemas_and_voice_wav(env, monkeypatch):
         http_client=httpx.Client(transport=httpx.MockTransport(_loop_gemini)),
     )
     assert "too many steps" in gb.turn("Check").lower()
-    assert gb._gemini_contents == []
+    assert gb._gemini_contents[-1]["parts"][0]["text"] == "Check"
 
     monkeypatch.setattr(config, "PUBLIC_MCP", True)
     monkeypatch.setattr(config, "ALLOW_DEMO_RESET", True)
