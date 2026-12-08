@@ -24,12 +24,60 @@ corrections to that PRD, and the review response are in
 | [`docs/operations.md`](docs/operations.md) | running it, every environment variable, pre-demo checks, clean run |
 | [`docs/developer.md`](docs/developer.md) | layout, the money rules, how to add a tool, the test map |
 | [`docs/troubleshooting.md`](docs/troubleshooting.md) | symptoms, causes and fixes, plus the deliberate limits |
+| [`docs/security.md`](docs/security.md) | Voice PIN, PROCL cue locks, certificate trust, identity scoping, and MCP session binding |
+| [`docs/NOVEL_NO_SCREEN_TECHNIQUES.md`](docs/NOVEL_NO_SCREEN_TECHNIQUES.md) | design specification for PROCL, HDSS, GlassEar, TrapRadar, MMDS, and Joint Disruption Salvage |
+
+## Setup
+
+Requires Python 3.11+ and `git`.
+
+```bash
+git clone https://github.com/Shdow-Prajwal/voice-trip-planner.git
+cd voice-trip-planner
+```
+
+Create a virtual environment and install dependencies:
+
+**Windows (PowerShell):**
+
+```powershell
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install --upgrade pip
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item .env.example .env
+```
+
+**Linux / macOS (bash/zsh):**
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install -r requirements.txt
+cp .env.example .env
+```
+
+`.env` is git-ignored and optional: leave it blank for the offline rule-based agent, or add keys (`GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`) or local Ollama settings (`TRIP_LLM_PROVIDER=ollama`, `OLLAMA_MODEL`) for `--llm` and neural voice.
+
+Optional local speech packages (only needed for `--mic` microphone capture, or `pyttsx3` TTS on Linux/macOS; Windows already uses built-in SAPI via `pywin32`):
+
+```bash
+# Windows (PowerShell): .venv\Scripts\python.exe -m pip install pyttsx3 SpeechRecognition PyAudio
+.venv/bin/python -m pip install pyttsx3 SpeechRecognition PyAudio
+```
 
 ## Run it
 
+**Windows (PowerShell):**
+
+```powershell
+$env:TRIP_ALLOW_DEV_TOKEN = "1"
+.venv\Scripts\python.exe -m uvicorn app.main:app --port 8000
+```
+
+**Linux / macOS (bash/zsh):**
+
 ```bash
-cd Desktop/voice-trip-planner
-TRIP_ALLOW_DEV_TOKEN=1 .venv/Scripts/python.exe -m uvicorn app.main:app --port 8000
+TRIP_ALLOW_DEV_TOKEN=1 .venv/bin/python -m uvicorn app.main:app --port 8000
 ```
 
 The MCP endpoint requires a bearer token. Set `TRIP_API_TOKENS="token:user,..."`;
@@ -38,11 +86,14 @@ stderr. For a fixed local token, set `TRIP_ALLOW_DEV_TOKEN=1` and use `dev-token
 (principal `traveler`); the bundled demo launchers do this for you.
 
 ```bash
+# On Windows PowerShell, use curl.exe instead of curl
 curl http://127.0.0.1:8000/health
-curl http://127.0.0.1:8000/tools -H 'Authorization: Bearer dev-token'
+curl http://127.0.0.1:8000/tools -H "Authorization: Bearer dev-token"
 ```
 
 ## Talk to it
+
+Use `.venv\Scripts\python.exe` on Windows or `.venv/bin/python` on Linux/macOS:
 
 ```bash
 # stage launcher: starts clean server, opens Judge Audit X-Ray (/xray), runs voice/LLM agent
@@ -57,10 +108,10 @@ curl http://127.0.0.1:8000/tools -H 'Authorization: Bearer dev-token'
 # same conversation in-process, asserts every rupee figure
 .venv/Scripts/python.exe demo/finale_demo.py
 
-# interactive, your own words (rule-based offline brain)
+# interactive, your own words (rule-based offline brain; requires a running server)
 .venv/Scripts/python.exe -m agent.host
 
-# interactive with Gemini / OpenRouter LLM + speech + tool trace
+# interactive with LLM + speech + tool trace (add --voice for hands-free without terminal transcript)
 .venv/Scripts/python.exe -m agent.host --llm --tts --mic --trace
 ```
 
@@ -68,15 +119,20 @@ The judge script is [`demo/voice_finale.txt`](demo/voice_finale.txt). Every line
 traveler utterance; the agent decides which tools to call from the results it gets
 back. With `--llm`, [`agent/llm_brain.py`](agent/llm_brain.py) uses
 [`demo/agent_system_prompt.md`](demo/agent_system_prompt.md) via Gemini
-(`GEMINI_API_KEY`) or OpenRouter (`OPENROUTER_API_KEY`) while the server still owns
-every balance, quote, approval token, and ledger invariant.
+(`GEMINI_API_KEY` / `GOOGLE_API_KEY`), Groq (`GROQ_API_KEY`), OpenRouter
+(`OPENROUTER_API_KEY`), OpenAI (`OPENAI_API_KEY`), or local Ollama (`OLLAMA_MODEL`)
+while the server still owns every balance, quote, approval token, and ledger invariant.
 
-For judges watching live, `GET /xray` serves a **read-only Judge Audit X-Ray**
-dashboard (budget partition bar, double-entry journal, approval tokens, saga log,
-blocked attacks, and a live RSA-2048 `+₹1` tamper verifier) while the traveler
-remains 100% screenless. When auth is enabled, open `/xray?token=<bearer>` or
-`/voice?token=<bearer>` once: the valid token mints a short-lived signed HttpOnly
-cookie so the page's own JSON calls stay authenticated without a login screen.
+For browser access:
+- `GET /` serves the Judge Welcome Portal.
+- `GET /voice` serves the screenless **Live Aurora Orb** UI (zero visible text or option lists).
+- `GET /xray` serves the **read-only Judge Audit X-Ray** dashboard (budget partition bar,
+  double-entry journal, approval tokens, saga log, blocked attacks, and a live RSA-2048
+  `+₹1` tamper verifier) while the traveler remains 100% screenless.
+
+When auth is enabled, open `/xray?token=<bearer>` or `/voice?token=<bearer>` once:
+the valid token mints a short-lived signed HttpOnly cookie so the page's own JSON
+calls stay authenticated without a login screen.
 
 ## Tests
 
@@ -91,7 +147,7 @@ cookie so the page's own JSON calls stay authenticated without a login screen.
 not touch an existing database, point `TRIP_DB` elsewhere instead of deleting; see
 [`docs/operations.md`](docs/operations.md).
 
-148 tests. The finale pins every figure: committed **₹26,500**, fees **₹500**,
+179 tests across 26 test files. The finale pins every figure: committed **₹26,500**, fees **₹500**,
 spent **₹27,000**, refunds **₹29,500**, unallocated **₹13,000**, and
 `spent + unallocated = ₹40,000`.
 
@@ -108,8 +164,9 @@ spent **₹27,000**, refunds **₹29,500**, unallocated **₹13,000**, and
 | `test_idempotency` | key reuse with different arguments is refused; retention sweep |
 | `test_property` | 20 randomized action sequences keep the partition exact |
 | `test_agent` | the spoken script drives real tool calls and reaches the pinned figures |
+| `test_finale` | end-to-end tool replay pinning every rupee figure and approval token |
 | `test_llm_brain` | Gemini + OpenRouter tool-calling loops, schema sanitization, approval & error paths |
-| `test_voice` | speech falls back to text; the host loop and CLI behave |
+| `test_voice` | speech falls back to text; Gemini TTS fallback & retry; the host loop and CLI behave |
 | `test_server` | handshake, `server/discover`, `tools/list`, `isError`, auth |
 | `test_xray` | live Judge Audit X-Ray snapshot, transcript feed, SSE stream, Origin/disable guards |
 | `test_inventory_expanded` | 59-city network, dynamic deterministic flights/hotels/activities, DEL→BLR refusal |
@@ -117,9 +174,11 @@ spent **₹27,000**, refunds **₹29,500**, unallocated **₹13,000**, and
 | `test_recommend` | deterministic flight comparison phrasing (`more` vs `less`) |
 | `test_mcp_interop` | the official `mcp` 2.3.0 SDK client, over real HTTP |
 | `test_public_mcp` | open `TRIP_PUBLIC_MCP=1` mode: no auth, CORS/PNA, `GET`/`DELETE /mcp`, stateless search, opt-in `reset_demo_data`, live `mcp` 2.3.0 `2026-07-28` `discover()` |
+| `test_security_hardening` | forged-header bypass blocked, signed UI cookies, session ownership, 413 body cap, PIN lockout, public wipe gate |
 | `test_judge_experience` | JSON floats, aliases, multi-package solver, `update_budget`, dry-run preview, hash chains, concurrent stress, fuzz invariants |
 | `test_root_cause_fixes` | Wave 1 & 2 audit regressions: per-trip `verify_ledger`, read-only `xray.snapshot`, ownership/`budget_paise` guards, legacy DB migration, zero-paise refunds, certificate statements & key regen, deferred-refund swaps, MCP strictness/`ToolError.hint`/PNA/origins, PIN redaction, money/inventory/recommend edges, Brain & LLMBrain rollback/schemas |
 | `test_glass_ear_salvage_echo` | GlassEar (`VoiceSeal`, `canonical_equation`, `TrapRadar`, `verify_spoken_claim`), PROCL orthogonal confirmation locking, Smith-rule HDSS + causal closure stress replay, MMDS mental-model diffs & branches, Server-Direct readback, VAD barge-in, Joint Disruption Salvage, and Opt-In EchoSeal |
+| `test_qa_defects` | black-box QA pass regressions: PIN replacement/lockout, PROCL cue enforcement, trusted certificate key check, principal-scoped `/money`, `/xray`, and MCP sessions |
 
 ## Tools (33 total)
 
@@ -133,7 +192,7 @@ spent **₹27,000**, refunds **₹29,500**, unallocated **₹13,000**, and
 | `hold_flight` / `hold_hotel` | available → held, reserves one seat/room |
 | `confirm_flight` / `confirm_hotel` | held → committed (needs `approval_token`, optional `voice_pin` / `spoken_echo`) |
 | `book_activity` | available → committed, no hold (needs `approval_token`, optional `voice_pin` / `spoken_echo`) |
-| `cancel_*` | held → available; or committed → refund + fee (needs `approval_token`) |
+| `cancel_flight` / `cancel_hotel` / `cancel_activity` | held → available; or committed → refund + fee (needs `approval_token`) |
 | `change_flight` / `change_hotel` | cancel + refund + rebook as one saga (needs `approval_token`) |
 | `settle_refund` | refunds_pending → available, once |
 | `set_voice_pin` | locks money-moving approvals behind a spoken 4–8 char/digit PIN |
@@ -206,21 +265,34 @@ app/
   certificate.py   reconciliation payload + RSA-2048 signing
   xray.py          read-only judge audit snapshot for /xray
   xray_ui.py       self-contained offline HTML/JS for Judge Audit X-Ray
+  voice_ui.py      self-contained zero-text /voice Live Aurora Orb HTML/JS
+  voice_web.py     /voice session manager and Gemini TTS audio bridge
   tools.py         33 MCP tools, approval enforcement, ownership
   mcp.py           JSON-RPC 2.0, both protocol eras (`2024-11-05`..`2025-11-25` & `2026-07-28`)
-  main.py          FastAPI app, auth, Origin/PNA checks, SSE, /xray
+  main.py          FastAPI app, auth, Origin/PNA checks, SSE, /xray, /voice, /mcp
 agent/
   api.py           HttpApi (MCP) and InProcessApi
   brain.py         deterministic rule-based conversation policy
-  llm_brain.py     optional Gemini / OpenRouter LLM tool-calling brain
-  voice.py         speech in/out with text fallback
-  host.py          the loop and CLI (--llm, --tts, --mic, --trace)
+  llm_brain.py     optional Gemini / Groq / OpenRouter / OpenAI / Ollama LLM brain
+  voice.py         Gemini Neural TTS/STT, Groq Whisper STT, Windows SAPI/pyttsx3, and text fallback
+  host.py          the loop and CLI (--llm, --tts, --mic, --voice, --fast-tts, --trace)
+demo/
+  stage.py         one-command stage launcher (MCP + /xray + voice/LLM/chaos)
+  chaos_demo.py    adversarial "Break My System" audit demo
+  voice_finale.py  full-stack judge finale runner over HTTP
+  finale_demo.py   in-process judge finale with exact rupee assertions
+  voice_finale.txt scripted traveler utterances for the finale
+  agent_system_prompt.md  system prompt for --llm mode
 docs/
   operations.md    run it, configure it, check it, clean run
   developer.md     invariants, adding a tool, test map
   troubleshooting.md  symptoms, causes, fixes, deliberate limits
+  security.md      PIN, PROCL, certificate trust, identity scoping, session binding
+  NOVEL_NO_SCREEN_TECHNIQUES.md  design specification for voice-only techniques
 scripts/
   check.py         suite + both demos in one command, one exit status
+.env.example       sample environment variables for optional LLM and voice keys
+requirements.txt   pinned Python dependencies
 Dockerfile         container build with TRIP_PUBLIC_MCP=1 for cloud deployment
 render.yaml        Render blueprint (free web service, /health check, TRIP_PUBLIC_MCP=1)
 Procfile           process entrypoint for Railway / buildpack platforms
@@ -231,12 +303,17 @@ Procfile           process entrypoint for Railway / buildpack platforms
 - Providers are a **deterministic simulator**. Every search response says
   `"provider": "simulator"`; no live availability is claimed.
 - The default agent is **rule-based** (`agent/brain.py`) for deterministic offline tests;
-  pass `--llm` (with `GEMINI_API_KEY` or `OPENROUTER_API_KEY`) for natural Gemini
-  conversations in [`agent/llm_brain.py`](agent/llm_brain.py).
-- Speech output uses the Windows SAPI voice through `pywin32`; on other platforms it
-  needs `pyttsx3`. Listening needs `SpeechRecognition` + `PyAudio`, and uses Google's
-  free endpoint, so it needs a network. Without them it is text, and a spoken run still
-  prints its transcript. Cloud STT/TTS is not wired, and no key is required.
-- Group cost-splitting, multi-currency/FX, email delivery and PDF receipts are not built.
-- The signing key is generated into `keys/` (git-ignored). A real deployment belongs in
-  a KMS, and the public key should be published out of band.
+  pass `--llm` (with `GEMINI_API_KEY` / `GOOGLE_API_KEY`, `GROQ_API_KEY`,
+  `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, or local Ollama via `TRIP_LLM_PROVIDER=ollama`)
+  for natural conversations in [`agent/llm_brain.py`](agent/llm_brain.py).
+- Speech output (`--tts` or `/voice`) uses Gemini Neural TTS when `GEMINI_API_KEY` or
+  `GOOGLE_API_KEY` is set, falling back per line to Windows SAPI (`pywin32`), `pyttsx3`
+  on other platforms, or browser `speechSynthesis` in `/voice`. Listening (`--mic`) needs
+  `SpeechRecognition` + `PyAudio` and uses Groq Whisper (`GROQ_API_KEY`), Gemini STT
+  (`GEMINI_API_KEY`), or Google's free endpoint (`recognize_google`). Without audio
+  packages it falls back to text, and a spoken run still prints its transcript. **No API
+  key is required** to run the server, tests, or offline rule-based CLI.
+- Group cost-splitting, multi-currency/FX, email delivery, and PDF receipts are not built.
+- Signing keys are generated into `keys/` (git-ignored). Set `TRIP_KEY_PASSPHRASE` to
+  encrypt the private key at rest; a production deployment belongs in a KMS, and the
+  public key should be published out of band.
