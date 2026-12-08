@@ -104,8 +104,8 @@ def run_chaos(api: HttpApi | InProcessApi) -> bool:
     h2 = api.call("hold_flight", trip_id=mini_id, quote_id=sg202["quote_id"])
     a2 = api.call("request_approval", trip_id=mini_id, action="confirm_flight", target_id=h2["booking_id"])
     api.call("confirm_flight", trip_id=mini_id, booking_id=h2["booking_id"], approval_token=a2["approval_token"])
-    a_swap = api.call("request_approval", trip_id=mini_id, action="change_flight", target_id=uk505["quote_id"])
     try:
+        a_swap = api.call("request_approval", trip_id=mini_id, action="change_flight", target_id=uk505["quote_id"])
         api.call(
             "change_flight",
             trip_id=mini_id,

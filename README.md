@@ -82,22 +82,22 @@ Use `.venv\Scripts\python.exe` on Windows or `.venv/bin/python` on Linux/macOS:
 
 ```bash
 # Stage launcher: starts a clean server, opens Judge Audit X-Ray (/xray), runs voice/LLM agent
-.venv/Scripts/python.exe demo/stage.py --trace
+.venv\Scripts\python.exe demo/stage.py --trace
 
 # Adversarial "Break My System" audit demo (feeds /xray live)
-.venv/Scripts/python.exe demo/chaos_demo.py
+.venv\Scripts\python.exe demo/chaos_demo.py
 
 # Full-stack finale: starts the server, runs the judge script over HTTP, verifies /money and signature
-.venv/Scripts/python.exe demo/voice_finale.py
+.venv\Scripts\python.exe demo/voice_finale.py
 
 # In-process finale: replays the judge script and asserts every rupee figure
-.venv/Scripts/python.exe demo/finale_demo.py
+.venv\Scripts\python.exe demo/finale_demo.py
 
 # Interactive CLI against a running server (rule-based offline brain)
-.venv/Scripts/python.exe -m agent.host
+.venv\Scripts\python.exe -m agent.host
 
 # Interactive CLI with LLM + neural speech + tool trace (add --voice for hands-free mode)
-.venv/Scripts/python.exe -m agent.host --llm --tts --mic --trace
+.venv\Scripts\python.exe -m agent.host --llm --tts --mic --trace
 ```
 
 The scripted judge conversation is [`demo/voice_finale.txt`](demo/voice_finale.txt). With `--llm`, [`agent/llm_brain.py`](agent/llm_brain.py) uses [`demo/agent_system_prompt.md`](demo/agent_system_prompt.md) via **Gemini** (`GEMINI_API_KEY` / `GOOGLE_API_KEY`), **Groq** (`GROQ_API_KEY`), **OpenRouter** (`OPENROUTER_API_KEY`), **OpenAI** (`OPENAI_API_KEY`), or local **Ollama** (`OLLAMA_MODEL`) while the server enforces every balance, quote, approval token, and ledger invariant.
@@ -175,7 +175,7 @@ Transport is Streamable HTTP on `/mcp` (`POST`, `GET`, `DELETE`, CORS + Private 
 
 `data/` and `keys/` are generated at runtime and git-ignored. To rehearse without touching an existing database, point `TRIP_DB` to a temporary path instead of deleting `data/`; see [`docs/operations.md`](docs/operations.md).
 
-**179 tests across 26 test files.** The finale pins every rupee figure: committed **₹26,500**, fees **₹500**, spent **₹27,000**, refunds **₹29,500**, unallocated **₹13,000**, and `spent + unallocated = ₹40,000`.
+**193 tests across 27 test files.** The finale pins every rupee figure: committed **₹26,500**, fees **₹500**, spent **₹27,000**, refunds **₹29,500**, unallocated **₹13,000**, and `spent + unallocated = ₹40,000`.
 
 | File | Coverage |
 |---|---|
@@ -205,6 +205,7 @@ Transport is Streamable HTTP on `/mcp` (`POST`, `GET`, `DELETE`, CORS + Private 
 | `test_root_cause_fixes` | Audit regressions: per-trip `verify_ledger`, read-only `xray.snapshot`, ownership/`budget_paise` guards, legacy DB migration, deferred-refund swaps, MCP strictness, PIN redaction |
 | `test_glass_ear_salvage_echo` | GlassEar (`VoiceSeal`, `canonical_equation`, `TrapRadar`, `verify_spoken_claim`), PROCL, HDSS + causal stress replay, MMDS, VAD barge-in, Joint Disruption Salvage, EchoSeal |
 | `test_qa_defects` | Black-box QA pass regressions: PIN replacement/lockout, PROCL cue enforcement, trusted certificate key check, principal-scoped `/money`, `/xray`, and MCP sessions |
+| `test_qa_defects_round3` | Round 3 QA regressions: CORS/auth/MCP hardening, tool boundary guards, and edge-case invariants |
 
 ## Documentation
 
@@ -264,10 +265,11 @@ docs/
   NOVEL_NO_SCREEN_TECHNIQUES.md  design specification for voice-only techniques
 scripts/
   check.py           suite + both demos in one command, one exit status
+.mcp.json          public MCP client configuration pointing at the Render /mcp endpoint
 .env.example         sample environment variables for optional LLM and voice keys
 requirements.txt     pinned Python dependencies
 Dockerfile           container build with TRIP_PUBLIC_MCP=1 for cloud deployment
-render.yaml          Render blueprint (free web service, /health check, TRIP_PUBLIC_MCP=1)
+render.yaml          Render blueprint (free web service, /health check, TRIP_PUBLIC_MCP=1, TRIP_ALLOW_DEMO_RESET=1, TRIP_XRAY_GLOBAL=1)
 Procfile             process entrypoint for Railway / buildpack platforms
 ```
 
