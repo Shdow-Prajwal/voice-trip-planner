@@ -139,3 +139,48 @@ def test_two_threads_cannot_both_take_the_last_seat(env, monkeypatch):
     assert holds == 1
     with db.transaction() as conn:
         assert db.verify_ledger(conn)["ok"]
+
+
+def test_parallel_travellers_each_get_their_own_hold(env, monkeypatch):
+    """Different travellers holding the same flight keep separate money and seats."""
+    monkeypatch.setitem(config.CAPACITY_BY_KIND, "flight", 3)
+    names = ["anna", "bob", "chitra"]
+    trip_ids = {name: _trip(name) for name in names}
+    quotes = {name: _quote(trip_id, "DG101") for name, trip_id in trip_ids.items()}
+
+    results: dict[str, object] = {}
+    barrier = threading.Barrier(len(names))
+
+    def worker(name: str) -> None:
+        barrier.wait()
+        try:
+            results[name] = _call(
+                "hold_flight", trip_id=trip_ids[name], quote_id=quotes[name]
+            )
+        except Exception as exc:  # noqa: BLE001 - a refusal is a result too
+            results[name] = exc
+
+    threads = [threading.Thread(target=worker, args=(name,)) for name in names]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert all(isinstance(value, dict) for value in results.values()), results
+    booking_ids = {value["booking_id"] for value in results.values()}  # type: ignore[index]
+    assert len(booking_ids) == len(names)
+
+    for name in names:
+        money = _call("get_budget", trip_id=trip_ids[name])["money"]
+        assert money["held_paise"] == results[name]["price_paise"]  # type: ignore[index]
+        assert money["committed_paise"] == 0
+        assert money["reconciles"]
+
+    with db.transaction() as conn:
+        reservations = conn.execute(
+            "SELECT COUNT(*) AS n FROM capacity_reservations "
+            "WHERE item_id = 'DG101' AND state IN ('held','confirmed')"
+        ).fetchone()["n"]
+    assert reservations == len(names)
+    with db.transaction() as conn:
+        assert db.verify_ledger(conn)["ok"]

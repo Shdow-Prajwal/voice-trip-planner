@@ -16,8 +16,15 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from fastapi.testclient import TestClient
 
-from app import certificate, config, tools, trust_voice, xray
-from app.errors import InvalidInput, InvalidState, NotApproved, NotFound, ToolError
+from app import certificate, config, db, tools, trust_voice, xray
+from app.errors import (
+    InvalidInput,
+    InvalidState,
+    NotApproved,
+    NotFound,
+    OverBudget,
+    ToolError,
+)
 from app.main import app
 from app.money import rupees_to_paise
 
@@ -242,6 +249,42 @@ def test_same_item_change_is_refused_and_charges_no_fee(env):
     assert money["penalties_paise"] == 0
 
 
+def test_over_budget_change_is_refused_before_a_token_is_issued(env):
+    trip_id = _trip(budget=19_000)
+    hotels = _call("search_hotels", trip_id=trip_id)["ranked"]
+    cheap = min(hotels, key=lambda h: h["price_paise"])
+    pricey = max(hotels, key=lambda h: h["price_paise"])
+
+    held = _call("hold_hotel", trip_id=trip_id, quote_id=cheap["quote_id"])
+    _call(
+        "confirm_hotel",
+        trip_id=trip_id,
+        booking_id=held["booking_id"],
+        approval_token=_token(trip_id, "confirm_hotel", held["booking_id"]),
+    )
+
+    # The saga would refuse this swap, so request_approval must refuse it too
+    # instead of reading out a price the traveler cannot approve.
+    with pytest.raises(OverBudget) as exc:
+        _approve(trip_id, "change_hotel", pricey["quote_id"])
+    assert exc.value.details.get("shortfall_paise", 0) > 0
+
+    with db.transaction() as conn:
+        minted = conn.execute(
+            "SELECT COUNT(*) AS n FROM approvals WHERE trip_id = ? AND action = 'change_hotel'",
+            (trip_id,),
+        ).fetchone()["n"]
+    assert minted == 0
+
+    # Raising the budget makes the same swap approvable, and it still executes.
+    _call("update_budget", trip_id=trip_id, budget_rupees=80_000)
+    token = _token(trip_id, "change_hotel", pricey["quote_id"])
+    changed = _call(
+        "change_hotel", trip_id=trip_id, quote_id=pricey["quote_id"], approval_token=token
+    )
+    assert changed["new_booking"]["item_id"] == pricey["item_id"]
+
+
 def test_approval_on_a_final_target_is_refused(env):
     trip_id = _trip()
     held = _hold_flight(trip_id)
@@ -329,6 +372,32 @@ def test_certificate_export_is_inline_and_verifiable(env):
         signature_b64=issued["signature_b64"],
     )
     assert bad["valid"] is False and bad["ok"] is False and bad["status"] == "invalid"
+
+
+def test_second_certificate_tracks_the_new_chain_state(env):
+    trip_id = _trip()
+    first = _call("issue_certificate", trip_id=trip_id)
+    assert first["payload"]["line_items"] == []
+
+    _hold_flight(trip_id)
+    second = _call("issue_certificate", trip_id=trip_id)
+
+    assert second["certificate_id"] != first["certificate_id"]
+    assert len(second["payload"]["line_items"]) == 1
+    assert second["payload"]["ledger"]["chain_length"] > first["payload"]["ledger"]["chain_length"]
+    assert second["public_key_pem"] == first["public_key_pem"]
+
+    # Both signatures are valid against the same pinned server key, so a second
+    # certificate cannot silently replace the trust root.
+    for issued in (first, second):
+        checked = _call(
+            "verify_certificate",
+            payload=issued["payload"],
+            signature_b64=issued["signature_b64"],
+        )
+        assert checked["valid"] is True and checked["trusted_key"] is True
+
+    assert first["payload"]["ledger"]["chain_head_sha256"] != second["payload"]["ledger"]["chain_head_sha256"]
 
 
 def test_rogue_public_key_cannot_validate_a_forged_certificate(env):

@@ -439,9 +439,10 @@ def test_temporal_hotel_window_day2_saga_and_deferred_refund_ceiling(env, monkey
     ap = tools.call_tool("request_approval", {"trip_id": t_def, "action": "confirm_flight", "target_id": hd["booking_id"]})
     tools.call_tool("confirm_flight", {"trip_id": t_def, "booking_id": hd["booking_id"], "approval_token": ap["approval_token"]})
     assert tools.call_tool("preview_budget_impact", {"trip_id": t_def, "action": "change_flight", "target_id": sg_def["quote_id"]})["feasible"] is False
-    ap_sw = tools.call_tool("request_approval", {"trip_id": t_def, "action": "change_flight", "target_id": sg_def["quote_id"]})
+    # The refusal now happens when approval is requested, not after the traveler
+    # has already repeated the price back to a token that can never execute.
     with pytest.raises(OverBudget):
-        tools.call_tool("change_flight", {"trip_id": t_def, "quote_id": sg_def["quote_id"], "approval_token": ap_sw["approval_token"]})
+        tools.call_tool("request_approval", {"trip_id": t_def, "action": "change_flight", "target_id": sg_def["quote_id"]})
 
 
 def test_mcp_protocol_strictness_hints_pna_origins_and_pin_redaction(env, monkeypatch):

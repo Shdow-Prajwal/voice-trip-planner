@@ -1361,7 +1361,8 @@ TOOLS: dict[str, dict[str, Any]] = {
         "description": (
             "Search flights (pass trip_id for bookable quote_ids, or origin/destination/depart_date directly). "
             f"Quotes stay bookable for {config.QUOTE_TTL_SECONDS} seconds. With trip_id, each option "
-            "carries affordable=true/false against the remaining budget."
+            "carries affordable=true/false against the remaining budget. Results are under `ranked` "
+            "(best first) with the top pick also in `recommended`; `count` is how many were found."
         ),
         "inputSchema": _schema(
             {
@@ -1380,7 +1381,9 @@ TOOLS: dict[str, dict[str, Any]] = {
         "description": (
             "Search hotels (pass trip_id for bookable quote_ids, or city/checkin/checkout directly). "
             f"Quotes stay bookable for {config.QUOTE_TTL_SECONDS} seconds. With trip_id, each option "
-            "carries affordable=true/false against the remaining budget."
+            "carries affordable=true/false against the remaining budget. Results are under `ranked` "
+            "(best first) with the top pick also in `recommended`; `count` is how many the city has "
+            "and `matched_count` is how many passed the trip's preferences."
         ),
         "inputSchema": _schema(
             {
@@ -1399,7 +1402,8 @@ TOOLS: dict[str, dict[str, Any]] = {
         "description": (
             "Search tours and activities in a city (pass trip_id for bookable quote_ids, or city/date directly). "
             f"Quotes stay bookable for {config.QUOTE_TTL_SECONDS} seconds. With trip_id it returns the "
-            "same unallocated_budget, affordable_item_ids and per-item affordable flag as flight/hotel search."
+            "same unallocated_budget, affordable_item_ids and per-item affordable flag as flight/hotel search. "
+            "Results are under `ranked` (best first) with the top pick also in `recommended`."
         ),
         "inputSchema": _schema(
             {"trip_id": _TRIP_ID, "city": {"type": "string"}, "date": {"type": "string"}}, []

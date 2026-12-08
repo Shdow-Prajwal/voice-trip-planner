@@ -274,27 +274,47 @@ def _synthesize_gemini_wav(text: str, api_key: str) -> bytes | None:
 
 
 def _split_tts_chunks(text: str, max_words: int = 24) -> list[str]:
-    """Split multi-sentence speech into short chunks so first-audio latency stays low."""
+    """Split multi-sentence speech into short chunks so first-audio latency stays low.
+
+    A long run-on sentence is also broken at commas/clauses: otherwise the orb
+    stays silent until the whole sentence has been synthesized, which is what
+    makes the voice sound late next to the reply.
+    """
     import re as _re
 
-    sentences = [s.strip() for s in _re.split(r"(?<=[.!?])\s+", text.strip()) if s.strip()]
-    if len(sentences) <= 1 and len(text.split()) <= max_words:
-        return [text]
+    stripped = text.strip()
+    if not stripped:
+        return []
+    sentences = [s.strip() for s in _re.split(r"(?<=[.!?])\s+", stripped) if s.strip()]
+    pieces: list[str] = []
+    for sentence in sentences:
+        if len(sentence.split()) <= max_words:
+            pieces.append(sentence)
+            continue
+        clause = ""
+        for part in _re.split(r"(?<=[,;:])\s+", sentence):
+            if clause and len(f"{clause} {part}".split()) > max_words:
+                pieces.append(clause)
+                clause = part
+            else:
+                clause = f"{clause} {part}".strip()
+        if clause:
+            pieces.append(clause)
     chunks: list[str] = []
     cur: list[str] = []
     cur_words = 0
-    for s in sentences:
-        w = len(s.split())
+    for piece in pieces:
+        w = len(piece.split())
         if cur and cur_words + w > max_words:
             chunks.append(" ".join(cur))
-            cur = [s]
+            cur = [piece]
             cur_words = w
         else:
-            cur.append(s)
+            cur.append(piece)
             cur_words += w
     if cur:
         chunks.append(" ".join(cur))
-    return chunks or [text]
+    return chunks or [stripped]
 
 
 def _speak_neural(
@@ -302,6 +322,7 @@ def _speak_neural(
     *,
     on_interrupt: Callable[[], None] | None = None,
     energy_probe: Callable[[], float] | None = None,
+    on_play: Callable[[], None] | None = None,
 ) -> bool:
     if sys.platform != "win32":
         return False
@@ -311,11 +332,25 @@ def _speak_neural(
     if not api_key:
         return False
 
+    # Fires once, when the first sentence's audio is ready and about to play, so
+    # the printed transcript and the voice appear together instead of the text
+    # landing a second or two before the speech.
+    started = False
+
+    def _start_playback() -> None:
+        nonlocal started
+        if started:
+            return
+        started = True
+        if on_play is not None:
+            on_play()
+
     chunks = _split_tts_chunks(text)
     if len(chunks) <= 1:
         wav = _synthesize_gemini_wav(text, api_key)
         if not wav:
             return False
+        _start_playback()
         try:
             if on_interrupt is not None or energy_probe is not None:
                 _play_wav_windows(wav, on_interrupt=on_interrupt, energy_probe=energy_probe)
@@ -333,6 +368,7 @@ def _speak_neural(
             wav = fut.result()
             if not wav:
                 return False
+            _start_playback()
             try:
                 if on_interrupt is not None or energy_probe is not None:
                     interrupted = _play_wav_windows(wav, on_interrupt=on_interrupt, energy_probe=energy_probe)
@@ -366,17 +402,30 @@ def speak(
 ) -> None:
     """Say a line, and print it so a spoken run still leaves a transcript unless quiet_print is True.
 
-    Never raises because audio is unavailable.
+    Never raises because audio is unavailable. With neural speech the transcript
+    is printed when playback starts, not when synthesis starts, so the text does
+    not appear on screen a second or two before the voice is heard.
     """
-    if not quiet_print:
+    printed = False
+
+    def _print_line() -> None:
+        nonlocal printed
+        if printed or quiet_print:
+            return
+        printed = True
         print(f"Agent: {text}", flush=True)
+
     if not tts:
+        _print_line()
         return
     try:  # pragma: no cover - depends on optional system voices / API
         if chime:
             _play_confirmation_chime()
-        if _speak_neural(text, on_interrupt=on_interrupt, energy_probe=energy_probe):
+        if _speak_neural(
+            text, on_interrupt=on_interrupt, energy_probe=energy_probe, on_play=_print_line
+        ):
             return
+        _print_line()
         if sys.platform == "win32":
             _sapi_voice().Speak(text, 0)
         else:

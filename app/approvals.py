@@ -408,6 +408,11 @@ def request(
                         kind=kind,
                         item_id=old["item_id"],
                     )
+                # Refuse an unaffordable swap now, not after the traveler has
+                # repeated the price back: the saga would reject it anyway.
+                saga.change_affordability(
+                    conn, trip_id=trip_id, kind=kind, old=old, new_item=q_item
+                )
                 old_price = int(old["price_paise"])
                 penalty_for_spec = bookings.penalty_for(kind, old_price) if old["status"] == "confirmed" else 0
                 refund = old_price - penalty_for_spec

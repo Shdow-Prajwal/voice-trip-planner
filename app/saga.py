@@ -49,6 +49,64 @@ def _rehold_previous(conn: sqlite3.Connection, trip_id: str, previous: dict[str,
         return None
 
 
+def change_affordability(
+    conn: sqlite3.Connection,
+    *,
+    trip_id: str,
+    kind: str,
+    old: sqlite3.Row | dict[str, Any],
+    new_item: dict[str, Any],
+) -> dict[str, Any]:
+    """Decide whether swapping `old` for `new_item` fits the budget, before any money moves.
+
+    Shared with `approvals.create` so a change the saga would refuse is also
+    refused when the approval is requested, instead of after the traveler has
+    already repeated the price back.
+    """
+    new_price = int(new_item["price_paise"])
+    old_price = int(old["price_paise"])
+    penalty = bookings.penalty_for(kind, old_price) if old["status"] == "confirmed" else 0
+    immediate_return = (
+        (old_price - penalty)
+        if (old["status"] == "held" or config.SETTLE_REFUNDS_IMMEDIATELY)
+        else 0
+    )
+    ceiling = ledger.headroom(conn, trip_id) + immediate_return
+    if new_price > ceiling:
+        if old["status"] == "confirmed" and not config.SETTLE_REFUNDS_IMMEDIATELY:
+            msg = (
+                f"The new {kind} costs {format_inr_short(new_price)}, but because refunds are deferred "
+                f"until settlement, only {format_inr_short(ceiling)} is currently spendable "
+                f"(short by {format_inr_short(new_price - ceiling)})."
+            )
+            hint = "settle pending refunds, pick a cheaper option, or raise the budget"
+        else:
+            msg = (
+                f"The new {kind} costs {format_inr_short(new_price)} but after refunding the old one "
+                f"({format_inr_short(old_price)} minus {format_inr_short(penalty)} fee) only "
+                f"{format_inr_short(ceiling)} is available (short by {format_inr_short(new_price - ceiling)})."
+            )
+            hint = "pick a cheaper option or cancel something else first"
+        raise OverBudget(
+            msg,
+            hint=hint,
+            shortfall_paise=new_price - ceiling,
+            shortfall=format_inr_short(new_price - ceiling),
+            kind=kind,
+            old_price_paise=old_price,
+            new_price_paise=new_price,
+            penalty_paise=penalty,
+            affordable_ceiling_paise=ceiling,
+        )
+    return {
+        "kind": kind,
+        "old_price_paise": old_price,
+        "new_price_paise": new_price,
+        "penalty_paise": penalty,
+        "affordable_ceiling_paise": ceiling,
+    }
+
+
 def change(
     conn: sqlite3.Connection,
     *,
@@ -83,43 +141,15 @@ def change(
     # 1. Plan. The old booking's money is only reusable after it is cancelled
     #    and settled (holds always release immediately; confirmed bookings only
     #    return immediately when SETTLE_REFUNDS_IMMEDIATELY is enabled).
-    penalty = bookings.penalty_for(kind, old_price) if old["status"] == "confirmed" else 0
-    immediate_return = (
-        (old_price - penalty)
-        if (old["status"] == "held" or config.SETTLE_REFUNDS_IMMEDIATELY)
-        else 0
+    plan = change_affordability(
+        conn, trip_id=trip_id, kind=kind, old=old, new_item=new_item
     )
-    ceiling = ledger.headroom(conn, trip_id) + immediate_return
+    penalty = plan["penalty_paise"]
+    ceiling = plan["affordable_ceiling_paise"]
     saga_id = db.new_id("saga")
     # A rejected plan is raised, not logged: the tool's transaction rolls back,
     # so a "rejected" row would vanish anyway. saga_log therefore only ever
     # contains sagas that actually ran.
-    if new_price > ceiling:
-        if old["status"] == "confirmed" and not config.SETTLE_REFUNDS_IMMEDIATELY:
-            msg = (
-                f"The new {kind} costs {format_inr_short(new_price)}, but because refunds are deferred "
-                f"until settlement, only {format_inr_short(ceiling)} is currently spendable "
-                f"(short by {format_inr_short(new_price - ceiling)})."
-            )
-            hint = "settle pending refunds, pick a cheaper option, or raise the budget"
-        else:
-            msg = (
-                f"The new {kind} costs {format_inr_short(new_price)} but after refunding the old one "
-                f"({format_inr_short(old_price)} minus {format_inr_short(penalty)} fee) only "
-                f"{format_inr_short(ceiling)} is available (short by {format_inr_short(new_price - ceiling)})."
-            )
-            hint = "pick a cheaper option or cancel something else first"
-        raise OverBudget(
-            msg,
-            hint=hint,
-            shortfall_paise=new_price - ceiling,
-            shortfall=format_inr_short(new_price - ceiling),
-            kind=kind,
-            old_price_paise=old_price,
-            new_price_paise=new_price,
-            penalty_paise=penalty,
-            affordable_ceiling_paise=ceiling,
-        )
 
     _log(
         conn,

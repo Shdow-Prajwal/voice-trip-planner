@@ -285,6 +285,23 @@ def test_host_cli_reports_an_unreachable_server(monkeypatch, capsys):
     assert "Could not reach" in capsys.readouterr().err
 
 
+def test_tts_chunks_stay_short_and_break_run_on_sentences():
+    # A single long sentence must still be split, or the orb is silent until the
+    # whole sentence has been synthesized.
+    long_line = (
+        "Your three night trip from Delhi to Mumbai is confirmed for two travelers, "
+        "the flight leaves at seven in the morning from terminal two, "
+        "the hotel is near the airport and includes breakfast every day."
+    )
+    chunks = voice._split_tts_chunks(long_line, max_words=18)
+    assert len(chunks) > 1
+    assert all(len(chunk.split()) <= 18 for chunk in chunks)
+    assert " ".join(chunks) == long_line
+
+    assert voice._split_tts_chunks("  ") == []
+    assert voice._split_tts_chunks("Booked.", max_words=18) == ["Booked."]
+
+
 def _tiny_wav_bytes() -> bytes:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
@@ -508,7 +525,11 @@ def test_voice_orb_ui_and_live_session_endpoints(env, monkeypatch):
         assert "Thinking..." in page.text
         assert "Speaking" in page.text
         assert "Mic Muted" in page.text
-        assert "ttsCooldownUntil" in page.text
+        # Fallback is per line, not per session: there must be no session cooldown
+        # that would keep the whole conversation on the browser voice.
+        assert "ttsCooldownUntil" not in page.text
+        assert "TTS_ATTEMPT_DELAYS_MS" in page.text
+        assert "web voice for this line only" in page.text
         assert "#000000" in page.text
 
         # Origin gate blocks untrusted origins; auth gate protects session endpoints when auth is enabled.

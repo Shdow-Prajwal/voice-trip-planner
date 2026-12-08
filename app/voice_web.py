@@ -245,7 +245,10 @@ def process_turn(
             pass
 
         pending = bool(getattr(sess.brain, "pending", None))
-        chunks = agent_voice._split_tts_chunks(str(reply), max_words=80)
+        # Short chunks: the first one is spoken as soon as it is synthesized, so a
+        # long reply no longer leaves the orb silent while the whole sentence set
+        # is rendered. The browser prefetches the next chunk while this one plays.
+        chunks = agent_voice._split_tts_chunks(str(reply), max_words=18)
 
     return {
         "no_speech": False,
